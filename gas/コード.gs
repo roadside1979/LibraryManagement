@@ -598,17 +598,24 @@ function resolveMasterMeta_(type) {
   throw new Error(`不正なマスタ種別です: ${type}`);
 }
 
-function getMasterList_(sheetName) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(sheetName);
+function getRawMasterList_(sheet) {
   if (!sheet || sheet.getLastRow() < 2) {
-    return sheetName === GENRE_SHEET_NAME ? DEFAULT_GENRES.slice() : DEFAULT_LOCATIONS.slice();
+    return [];
   }
-
   const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
   return values
     .map(row => String(row[0] || '').trim())
     .filter(v => v !== '');
+}
+
+function getMasterList_(sheetName) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(sheetName);
+  const rawList = getRawMasterList_(sheet);
+  if (rawList.length === 0) {
+    return sheetName === GENRE_SHEET_NAME ? DEFAULT_GENRES.slice() : DEFAULT_LOCATIONS.slice();
+  }
+  return rawList;
 }
 
 function addMaster_(type, name) {
@@ -624,7 +631,7 @@ function addMaster_(type, name) {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     ensureMasterSheet_(ss, meta.sheetName, meta.headerName, []);
     const sheet = ss.getSheetByName(meta.sheetName);
-    const list = getMasterList_(meta.sheetName);
+    const list = getRawMasterList_(sheet);
 
     if (list.indexOf(cleanName) !== -1) {
       return { success: false, code: 'DUPLICATE_MASTER', message: `「${cleanName}」はすでに登録されています。` };
@@ -1251,7 +1258,7 @@ function ensureMasterSheet_(ss, sheetName, headerName, initialItems) {
     sheet.getRange(1, 1, 1, 2).setValues([[headerName, '表示順']]);
   }
 
-  const existing = getMasterList_(sheetName);
+  const existing = getRawMasterList_(sheet);
   const toAdd = initialItems.filter(item => item && existing.indexOf(item) === -1);
   if (toAdd.length > 0) {
     const startOrder = existing.length + 1;
@@ -1267,7 +1274,7 @@ function ensureMasterValueExists_(sheetName, value) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(sheetName);
   if (!sheet) return;
-  const list = getMasterList_(sheetName);
+  const list = getRawMasterList_(sheet);
   if (list.indexOf(clean) === -1) {
     sheet.appendRow([clean, list.length + 1]);
   }
