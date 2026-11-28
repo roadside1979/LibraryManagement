@@ -879,8 +879,20 @@ function fetchFromOpenBD_(isbn) {
 function fetchFromNDL_(isbn) {
   try {
     const url = 'https://ndlsearch.ndl.go.jp/api/opensearch?isbn=' + encodeURIComponent(isbn);
-    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-    if (res.getResponseCode() !== 200) return null;
+    const options = {
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'LibraryManagementSystem/2.0' }
+    };
+    let res = UrlFetchApp.fetch(url, options);
+    // 一時的な 429 制限時は1回だけ短い待機後に再試行
+    if (res.getResponseCode() === 429) {
+      Utilities.sleep(600);
+      res = UrlFetchApp.fetch(url, options);
+    }
+    if (res.getResponseCode() !== 200) {
+      Logger.log(`NDL HTTP ${res.getResponseCode()} for ${isbn}`);
+      return null;
+    }
 
     const doc = XmlService.parse(res.getContentText());
     const root = doc.getRootElement();
@@ -947,28 +959,36 @@ function fetchFromCiNii_(isbn) {
   }
 }
 
-/** 4. Google Books API (中国語・英語を含む多言語書籍を広くカバー) */
+/** 4. Google Books API (中国語・英語を含む多言語書籍を広くカバー / isbn:付き＋なしフォールバック) */
 function fetchFromGoogleBooks_(isbn) {
   try {
     const apiKey = PropertiesService.getScriptProperties().getProperty('GOOGLE_BOOKS_API_KEY');
-    let url = 'https://www.googleapis.com/books/v1/volumes?q=' + encodeURIComponent('isbn:' + isbn);
-    if (apiKey) {
-      url += '&key=' + encodeURIComponent(apiKey);
+    const queries = ['isbn:' + isbn, isbn];
+
+    for (let i = 0; i < queries.length; i++) {
+      let url = 'https://www.googleapis.com/books/v1/volumes?q=' + encodeURIComponent(queries[i]);
+      if (apiKey) {
+        url += '&key=' + encodeURIComponent(apiKey);
+      }
+
+      const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+      if (res.getResponseCode() !== 200) {
+        Logger.log(`GoogleBooks HTTP ${res.getResponseCode()} for query=${queries[i]}`);
+        continue;
+      }
+
+      const data = JSON.parse(res.getContentText());
+      if (data.items && data.items.length > 0 && data.items[0].volumeInfo) {
+        const info = data.items[0].volumeInfo;
+        return {
+          title: String(info.title || '').trim(),
+          author: Array.isArray(info.authors) ? info.authors.join(', ') : '',
+          publisher: String(info.publisher || '').trim(),
+          year: extractYear_(info.publishedDate || '')
+        };
+      }
     }
-
-    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-    if (res.getResponseCode() !== 200) return null;
-
-    const data = JSON.parse(res.getContentText());
-    if (!data.items || data.items.length === 0 || !data.items[0].volumeInfo) return null;
-
-    const info = data.items[0].volumeInfo;
-    return {
-      title: String(info.title || '').trim(),
-      author: Array.isArray(info.authors) ? info.authors.join(', ') : '',
-      publisher: String(info.publisher || '').trim(),
-      year: extractYear_(info.publishedDate || '')
-    };
+    return null;
   } catch (err) {
     Logger.log('GoogleBooks error: ' + err.message);
     return null;

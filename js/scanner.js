@@ -1,13 +1,20 @@
 /**
  * バーコードスキャナー制御モジュール (QuaggaJS)
- * 日本の書籍2段バーコードの下段(192...)誤読を避け、ISBN(978/979の13桁または10桁)を優先検出します。
+ * 誤読防止のため以下を実施:
+ * 1. EAN-13 (ean_reader) に限定
+ * 2. 978 / 979 始まりの13桁のみ許可（日本の2段目 192... を除外）
+ * 3. ISBN-13 チェックディジットの厳密検証
+ * 4. 同じ有効ISBNを3回検出したときのみ確定（ピント合わせ中の誤読を排除）
  */
+const REQUIRED_CONSECUTIVE_HITS = 3;
+
 export class BarcodeScanner {
   constructor(targetSelector, onDetectedCallback, onErrorCallback) {
     this.targetSelector = targetSelector;
     this.onDetectedCallback = onDetectedCallback;
     this.onErrorCallback = onErrorCallback;
     this.active = false;
+    this._hitCounts = new Map();
     this._boundHandler = this._handleDetected.bind(this);
   }
 
@@ -23,6 +30,7 @@ export class BarcodeScanner {
     const targetEl = document.querySelector(this.targetSelector);
     if (!targetEl) return;
 
+    this._hitCounts.clear();
     targetEl.innerHTML = '';
     this.active = true;
 
@@ -39,7 +47,7 @@ export class BarcodeScanner {
           }
         },
         decoder: {
-          readers: ['ean_reader', 'ean_8_reader', 'code_128_reader', 'upc_reader']
+          readers: ['ean_reader']
         },
         locate: true
       },
@@ -71,6 +79,7 @@ export class BarcodeScanner {
       // ignore
     }
     this.active = false;
+    this._hitCounts.clear();
     const targetEl = document.querySelector(this.targetSelector);
     if (targetEl) {
       targetEl.innerHTML = '<span>「スキャン開始」を押すとカメラが起動します</span>';
@@ -78,22 +87,40 @@ export class BarcodeScanner {
   }
 
   _handleDetected(data) {
-    if (!data || !data.codeResult || !data.codeResult.code) return;
+    if (!this.active || !data || !data.codeResult || !data.codeResult.code) return;
     const code = String(data.codeResult.code).replace(/[-\s]/g, '').trim();
 
-    // 日本の書籍の2段目（価格・Cコード: 192で始まる13桁）は無視してISBNを待つ
-    if (/^192\d{10}$/.test(code)) {
+    // 978 / 979 で始まる13桁 ISBN-13 以外は無視（2段目の 192... や誤読を排除）
+    if (!/^97[89]\d{10}$/.test(code)) {
       return;
     }
 
-    // ISBN-13 (978/979) または 10〜13桁の英数字(末尾X許容)を受け付け
-    if (!/^(97[89]\d{10}|\d{9}[\dX]|\d{13})$/i.test(code)) {
+    // EAN-13 チェックディジット検証
+    if (!isValidIsbn13(code)) {
+      return;
+    }
+
+    const nextCount = (this._hitCounts.get(code) || 0) + 1;
+    this._hitCounts.set(code, nextCount);
+
+    if (nextCount < REQUIRED_CONSECUTIVE_HITS) {
       return;
     }
 
     this.stop();
     if (this.onDetectedCallback) {
-      this.onDetectedCallback(code.toUpperCase());
+      this.onDetectedCallback(code);
     }
   }
+}
+
+export function isValidIsbn13(code) {
+  if (!/^\d{13}$/.test(code)) return false;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    const digit = Number(code[i]);
+    sum += i % 2 === 0 ? digit : digit * 3;
+  }
+  const checkDigit = (10 - (sum % 10)) % 10;
+  return checkDigit === Number(code[12]);
 }

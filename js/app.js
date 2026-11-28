@@ -88,9 +88,13 @@ function bindEvents() {
   document.getElementById('viewCardBtn').addEventListener('click', () => setViewMode('card'));
   document.getElementById('viewTableBtn').addEventListener('click', () => setViewMode('table'));
 
-  // もっと見る
+  // もっと見る / すべて表示
   document.getElementById('loadMoreBtn').addEventListener('click', () => {
     state.visibleCount += PAGE_SIZE;
+    renderBookList();
+  });
+  document.getElementById('showAllBtn').addEventListener('click', () => {
+    state.visibleCount = Math.max(state.books.length, PAGE_SIZE);
     renderBookList();
   });
 
@@ -513,8 +517,72 @@ function resetFilters() {
 }
 
 // ============================================================
-// 新規登録 & 複数書誌API相互参照
+// 新規登録 & 複数書誌API相互参照（ブラウザ直接openBD ＋ GAS相互補完）
 // ============================================================
+
+async function fetchOpenBdDirectly(isbn) {
+  try {
+    const res = await fetch(`https://api.openbd.jp/v1/get?isbn=${encodeURIComponent(isbn)}`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!Array.isArray(data) || !data[0] || !data[0].summary) return null;
+
+    const s = data[0].summary;
+    const rawYear = String(s.pubdate || '').trim();
+    const yearMatch = /^(1\d{3}|20\d{2})/.exec(rawYear);
+    const title = String(s.title || '').trim();
+    const author = String(s.author || '').replace(/\s+/g, ' ').trim();
+    const publisher = String(s.publisher || '').trim();
+    const year = yearMatch ? yearMatch[1] : rawYear;
+
+    if (!title && !author && !publisher && !year) return null;
+    return { isbn, title, author, publisher, year };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function lookupBookHybrid(rawIsbn) {
+  const isbn = String(rawIsbn || '').replace(/[-\s]/g, '').toUpperCase().trim();
+  const merged = { isbn, title: '', author: '', publisher: '', year: '' };
+  const sources = [];
+
+  // 1. まずブラウザから直接 openBD に問い合わせ（日本の書籍は0.2秒で確実に取得）
+  const openBdBook = await fetchOpenBdDirectly(isbn);
+  if (openBdBook) {
+    ['title', 'author', 'publisher', 'year'].forEach(field => {
+      if (openBdBook[field]) merged[field] = openBdBook[field];
+    });
+    sources.push('openBD');
+  }
+
+  // 2. 全項目が揃っていなければ GAS 側の複数書誌API（NDL / CiNii / Google Books / Open Library）で相互補完
+  const isComplete = Boolean(merged.title && merged.author && merged.publisher && merged.year);
+  if (!isComplete) {
+    try {
+      const gasRes = await ApiClient.lookupBook(isbn);
+      if (gasRes && gasRes.success && gasRes.found && gasRes.book) {
+        let contributed = false;
+        ['title', 'author', 'publisher', 'year'].forEach(field => {
+          if (!merged[field] && gasRes.book[field]) {
+            merged[field] = gasRes.book[field];
+            contributed = true;
+          }
+        });
+        if (contributed && Array.isArray(gasRes.sources)) {
+          gasRes.sources.forEach(src => {
+            if (sources.indexOf(src) === -1) sources.push(src);
+          });
+        }
+      }
+    } catch (_) {
+      // openBD で既に取れている場合はそのまま返す
+    }
+  }
+
+  const found = Boolean(merged.title || merged.author || merged.publisher || merged.year);
+  return { found, book: merged, sources };
+}
 
 async function lookupForAddForm(isbn) {
   const banner = document.getElementById('lookupSourceBanner');
@@ -522,11 +590,7 @@ async function lookupForAddForm(isbn) {
 
   setLoading(true, '複数の書誌データベースを相互参照中...');
   try {
-    const res = await ApiClient.lookupBook(isbn);
-    if (!res.success) {
-      showToast(res.message || '書誌検索に失敗しました。', 'error');
-      return;
-    }
+    const res = await lookupBookHybrid(isbn);
 
     if (res.found && res.book) {
       document.getElementById('addIsbn').value = res.book.isbn || isbn;
@@ -535,11 +599,14 @@ async function lookupForAddForm(isbn) {
       if (res.book.publisher) document.getElementById('addPublisher').value = res.book.publisher;
       if (res.book.year) document.getElementById('addYear').value = res.book.year;
 
-      banner.textContent = `参照元: ${res.sources.join(' + ')}（不足項目があれば手動で補完できます）`;
+      banner.textContent = `参照元: ${res.sources.join(' + ')}（内容を確認して下の「この内容で登録する」を押してください）`;
       banner.classList.remove('hidden');
-      showToast('書誌情報を取得しました。', 'success');
+      showToast(`書誌情報を取得しました（${res.sources.join(' + ')}）。`, 'success');
     } else {
-      showToast('書誌情報が見つかりませんでした。手動で入力してください。', 'warning');
+      banner.textContent = '公開書誌データベースに未登録の書籍です。タイトル等を手入力すれば、下の「この内容で登録する」からそのまま登録できます。';
+      banner.classList.remove('hidden');
+      showToast('書誌情報が見つかりませんでした。タイトルを手入力して登録できます。', 'warning');
+      document.getElementById('addTitle').focus();
     }
   } catch (err) {
     showToast(err.message, 'error');
@@ -745,8 +812,8 @@ async function handleEnrichSingleBook() {
   banner.classList.add('hidden');
   setLoading(true, '複数の書誌データベースから不足情報を検索中...');
   try {
-    const res = await ApiClient.lookupBook(isbn);
-    if (!res.success || !res.found || !res.book) {
+    const res = await lookupBookHybrid(isbn);
+    if (!res.found || !res.book) {
       showToast('該当する書誌情報が見つかりませんでした。', 'warning');
       return;
     }
