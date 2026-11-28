@@ -1,0 +1,1055 @@
+import { ApiClient } from './api.js';
+import { BarcodeScanner } from './scanner.js';
+
+const PAGE_SIZE = 50;
+
+const state = {
+  books: [],
+  genres: [],
+  locations: [],
+  sourcesEnabled: {},
+  activeTab: 'list',
+  viewMode: window.innerWidth >= 768 ? 'table' : 'card',
+  visibleCount: PAGE_SIZE,
+  filters: {
+    query: '',
+    location: '',
+    genre: '',
+    status: '',
+    sort: 'updatedDesc'
+  },
+  pendingDuplicateBook: null,
+  pendingDeleteMaster: null,
+  enrichNextIndex: 0
+};
+
+let scanner = null;
+
+// ============================================================
+// 初期化
+// ============================================================
+
+document.addEventListener('DOMContentLoaded', () => {
+  bindEvents();
+
+  ApiClient.onUnauthorized = (msg) => {
+    showLoginScreen(msg || 'パスワードを再度入力してください。');
+  };
+
+  const savedPassword = ApiClient.getSavedPassword();
+  if (savedPassword) {
+    tryAutoLogin(savedPassword);
+  } else {
+    showLoginScreen();
+  }
+});
+
+function bindEvents() {
+  // ログイン
+  document.getElementById('loginForm').addEventListener('submit', handleLoginSubmit);
+
+  // ナビゲーション（PC・スマホ共通）
+  document.querySelectorAll('[data-tab]').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  // 再読み込み
+  document.getElementById('refreshBtn').addEventListener('click', () => loadInitialData(true));
+
+  // 一覧・検索フィルタ
+  document.getElementById('searchInput').addEventListener('input', (e) => {
+    state.filters.query = e.target.value;
+    state.visibleCount = PAGE_SIZE;
+    renderBookList();
+  });
+  document.getElementById('filterLocation').addEventListener('change', (e) => {
+    state.filters.location = e.target.value;
+    state.visibleCount = PAGE_SIZE;
+    renderSummaryChips();
+    renderBookList();
+  });
+  document.getElementById('filterGenre').addEventListener('change', (e) => {
+    state.filters.genre = e.target.value;
+    state.visibleCount = PAGE_SIZE;
+    renderBookList();
+  });
+  document.getElementById('filterStatus').addEventListener('change', (e) => {
+    state.filters.status = e.target.value;
+    state.visibleCount = PAGE_SIZE;
+    renderBookList();
+  });
+  document.getElementById('sortSelect').addEventListener('change', (e) => {
+    state.filters.sort = e.target.value;
+    renderBookList();
+  });
+  document.getElementById('resetFilterBtn').addEventListener('click', resetFilters);
+
+  // 表示切替（カード / テーブル）
+  document.getElementById('viewCardBtn').addEventListener('click', () => setViewMode('card'));
+  document.getElementById('viewTableBtn').addEventListener('click', () => setViewMode('table'));
+
+  // もっと見る
+  document.getElementById('loadMoreBtn').addEventListener('click', () => {
+    state.visibleCount += PAGE_SIZE;
+    renderBookList();
+  });
+
+  // 新規登録＆バーコードスキャン
+  scanner = new BarcodeScanner(
+    '#barcodeScanner',
+    async (isbn) => {
+      document.getElementById('addIsbn').value = isbn;
+      showToast(`ISBN (${isbn}) を読み取りました。書誌情報を検索します...`);
+      await lookupForAddForm(isbn);
+    },
+    (errMsg) => showToast(errMsg, 'error')
+  );
+
+  document.getElementById('startScanBtn').addEventListener('click', () => scanner.start());
+  document.getElementById('stopScanBtn').addEventListener('click', () => scanner.stop());
+  document.getElementById('lookupIsbnBtn').addEventListener('click', () => {
+    const isbn = document.getElementById('addIsbn').value.trim();
+    if (!isbn) {
+      showToast('検索する ISBN を入力してください。', 'warning');
+      return;
+    }
+    lookupForAddForm(isbn);
+  });
+  document.getElementById('addBookForm').addEventListener('submit', handleAddBookSubmit);
+
+  // 編集モーダル
+  document.getElementById('closeEditModalBtn').addEventListener('click', closeEditModal);
+  document.getElementById('cancelEditBtn').addEventListener('click', closeEditModal);
+  document.getElementById('editBookForm').addEventListener('submit', handleUpdateBookSubmit);
+  document.getElementById('deleteBookBtn').addEventListener('click', handleDeleteBook);
+  document.getElementById('enrichSingleBtn').addEventListener('click', handleEnrichSingleBook);
+  document.getElementById('editModalBackdrop').addEventListener('click', (e) => {
+    if (e.target.id === 'editModalBackdrop') closeEditModal();
+  });
+
+  // 重複確認モーダル
+  document.getElementById('cancelDuplicateBtn').addEventListener('click', closeDuplicateModal);
+  document.getElementById('confirmDuplicateBtn').addEventListener('click', handleConfirmDuplicateAdd);
+
+  // マスタ管理
+  document.getElementById('addGenreForm').addEventListener('submit', (e) => handleAddMaster(e, 'genre'));
+  document.getElementById('addLocationForm').addEventListener('submit', (e) => handleAddMaster(e, 'location'));
+  document.getElementById('cancelDeleteMasterBtn').addEventListener('click', closeDeleteMasterModal);
+  document.getElementById('confirmDeleteMasterBtn').addEventListener('click', handleConfirmDeleteMaster);
+
+  // 設定・一括補完・ログアウト
+  document.getElementById('runEnrichBatchBtn').addEventListener('click', handleRunEnrichBatch);
+  document.getElementById('logoutBtn').addEventListener('click', handleLogout);
+}
+
+// ============================================================
+// 認証フロー
+// ============================================================
+
+function showLoginScreen(errorMsg = '') {
+  if (scanner) scanner.stop();
+  document.getElementById('appShell').classList.add('hidden');
+  document.getElementById('loginScreen').classList.remove('hidden');
+
+  const errorBox = document.getElementById('loginError');
+  if (errorMsg) {
+    errorBox.textContent = errorMsg;
+    errorBox.classList.remove('hidden');
+  } else {
+    errorBox.classList.add('hidden');
+  }
+}
+
+function showAppShell() {
+  document.getElementById('loginScreen').classList.add('hidden');
+  document.getElementById('appShell').classList.remove('hidden');
+  updateViewToggleUI();
+}
+
+async function tryAutoLogin(password) {
+  setLoading(true, 'ログイン確認中...');
+  try {
+    const res = await ApiClient.verifyAuth(password);
+    if (res.success) {
+      showAppShell();
+      await loadInitialData(false);
+    } else {
+      ApiClient.clearPassword();
+      showLoginScreen(res.message || 'パスワードが正しくありません。');
+    }
+  } catch (err) {
+    showLoginScreen(err.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function handleLoginSubmit(e) {
+  e.preventDefault();
+  const password = document.getElementById('loginPassword').value;
+  const remember = document.getElementById('rememberPassword').checked;
+  const errorBox = document.getElementById('loginError');
+  errorBox.classList.add('hidden');
+
+  if (!password) {
+    errorBox.textContent = 'パスワードを入力してください。';
+    errorBox.classList.remove('hidden');
+    return;
+  }
+
+  setLoading(true, '認証中...');
+  try {
+    const res = await ApiClient.verifyAuth(password);
+    if (!res.success) {
+      errorBox.textContent = res.message || 'パスワードが正しくありません。';
+      errorBox.classList.remove('hidden');
+      return;
+    }
+
+    ApiClient.setPassword(password, remember);
+    document.getElementById('loginPassword').value = '';
+    showAppShell();
+    await loadInitialData(false);
+    showToast('ログインしました。', 'success');
+  } catch (err) {
+    errorBox.textContent = err.message;
+    errorBox.classList.remove('hidden');
+  } finally {
+    setLoading(false);
+  }
+}
+
+function handleLogout() {
+  if (!confirm('ログアウトして保存済みのパスワードを消去しますか？')) return;
+  ApiClient.clearPassword();
+  state.books = [];
+  showLoginScreen();
+  showToast('ログアウトしました。');
+}
+
+// ============================================================
+// データ読み込み & 画面更新
+// ============================================================
+
+async function loadInitialData(showNotification = false) {
+  setLoading(true, '蔵書データを読み込み中...');
+  try {
+    const res = await ApiClient.getInitialData();
+    if (!res.success) {
+      showToast(res.message || 'データの読み込みに失敗しました。', 'error');
+      return;
+    }
+
+    state.books = Array.isArray(res.books) ? res.books : [];
+    state.genres = Array.isArray(res.genres) ? res.genres : [];
+    state.locations = Array.isArray(res.locations) ? res.locations : [];
+    state.sourcesEnabled = res.sourcesEnabled || {};
+
+    refreshAllViews();
+    if (showNotification) {
+      showToast(`最新データ（${state.books.length}件）を読み込みました。`, 'success');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+function refreshAllViews() {
+  populateMasterSelects();
+  renderSummaryChips();
+  renderBookList();
+  renderMasterLists();
+  renderSettingsInfo();
+}
+
+function switchTab(tabName) {
+  state.activeTab = tabName;
+  if (tabName !== 'add' && scanner) {
+    scanner.stop();
+  }
+
+  document.querySelectorAll('.tab-section').forEach(sec => {
+    sec.classList.toggle('hidden', sec.id !== `tab-${tabName}`);
+  });
+  document.querySelectorAll('[data-tab]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tab === tabName);
+  });
+
+  if (tabName === 'settings') {
+    renderSettingsInfo();
+  }
+}
+
+function populateMasterSelects() {
+  // フィルタ用ドロップダウン
+  fillSelect('filterLocation', state.locations, 'すべての所蔵場所', state.filters.location);
+  fillSelect('filterGenre', state.genres, 'すべての書籍の種類', state.filters.genre);
+
+  // 新規登録用ドロップダウン
+  const currentAddLoc = document.getElementById('addLocation').value || state.locations[0] || '未設定';
+  const currentAddGenre = document.getElementById('addGenre').value || '';
+  fillSelect('addLocation', state.locations, null, currentAddLoc);
+  fillSelect('addGenre', state.genres, '（未選択）', currentAddGenre);
+
+  // 編集モーダル用ドロップダウン
+  fillSelect('editLocation', state.locations, null, document.getElementById('editLocation').value);
+  fillSelect('editGenre', state.genres, '（未選択）', document.getElementById('editGenre').value);
+}
+
+function fillSelect(selectId, items, emptyLabel, selectedValue) {
+  const el = document.getElementById(selectId);
+  if (!el) return;
+
+  const opts = [];
+  if (emptyLabel !== null) {
+    opts.push(`<option value="">${escapeHtml(emptyLabel)}</option>`);
+  }
+  items.forEach(item => {
+    opts.push(`<option value="${escapeHtml(item)}">${escapeHtml(item)}</option>`);
+  });
+
+  // 選択中の値がマスタ外の場合も消えないよう一時的に含める
+  if (selectedValue && items.indexOf(selectedValue) === -1) {
+    opts.push(`<option value="${escapeHtml(selectedValue)}">${escapeHtml(selectedValue)}</option>`);
+  }
+
+  el.innerHTML = opts.join('');
+  if (selectedValue !== undefined && selectedValue !== null) {
+    el.value = selectedValue;
+  }
+}
+
+// ============================================================
+// 一覧・検索・絞り込み
+// ============================================================
+
+function renderSummaryChips() {
+  const container = document.getElementById('summaryChips');
+  const counts = {};
+  state.locations.forEach(loc => { counts[loc] = 0; });
+  state.books.forEach(b => {
+    const loc = b.location || '未設定';
+    counts[loc] = (counts[loc] || 0) + 1;
+  });
+
+  const chips = [
+    `<button type="button" class="summary-chip ${state.filters.location === '' ? 'active' : ''}" data-loc-chip="">すべて <span class="chip-count">${state.books.length}</span></button>`
+  ];
+
+  Object.entries(counts).forEach(([loc, cnt]) => {
+    const isActive = state.filters.location === loc;
+    chips.push(
+      `<button type="button" class="summary-chip ${isActive ? 'active' : ''}" data-loc-chip="${escapeHtml(loc)}">${escapeHtml(loc)} <span class="chip-count">${cnt}</span></button>`
+    );
+  });
+
+  container.innerHTML = chips.join('');
+  container.querySelectorAll('[data-loc-chip]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.filters.location = btn.dataset.locChip;
+      document.getElementById('filterLocation').value = state.filters.location;
+      state.visibleCount = PAGE_SIZE;
+      renderSummaryChips();
+      renderBookList();
+    });
+  });
+}
+
+function getFilteredBooks() {
+  const q = normalizeSearchText(state.filters.query);
+  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+
+  const filtered = state.books.filter(book => {
+    if (state.filters.location && (book.location || '未設定') !== state.filters.location) {
+      return false;
+    }
+    if (state.filters.genre && (book.genre || '') !== state.filters.genre) {
+      return false;
+    }
+    if (state.filters.status && (book.status || '') !== state.filters.status) {
+      return false;
+    }
+    if (tokens.length > 0) {
+      const haystack = normalizeSearchText([
+        book.title,
+        book.author,
+        book.publisher,
+        book.isbn,
+        book.genre,
+        book.location,
+        book.year,
+        book.id
+      ].join(' '));
+      return tokens.every(t => haystack.indexOf(t) !== -1);
+    }
+    return true;
+  });
+
+  const sortKey = state.filters.sort;
+  filtered.sort((a, b) => {
+    if (sortKey === 'titleAsc') return (a.title || '').localeCompare(b.title || '', 'ja');
+    if (sortKey === 'authorAsc') return (a.author || '').localeCompare(b.author || '', 'ja');
+    if (sortKey === 'yearDesc') return String(b.year || '').localeCompare(String(a.year || ''));
+    if (sortKey === 'idAsc') return String(a.id || '').localeCompare(String(b.id || ''));
+    // updatedDesc（デフォルト）
+    return String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) || String(b.id || '').localeCompare(String(a.id || ''));
+  });
+
+  return filtered;
+}
+
+function renderBookList() {
+  const filtered = getFilteredBooks();
+  const visible = filtered.slice(0, state.visibleCount);
+
+  document.getElementById('resultCount').textContent =
+    filtered.length === state.books.length
+      ? `全 ${state.books.length} 冊`
+      : `${filtered.length} 冊表示（全 ${state.books.length} 冊中）`;
+
+  const cardWrap = document.getElementById('bookCardList');
+  const tableWrap = document.getElementById('bookTableWrap');
+  const emptyEl = document.getElementById('emptyBookState');
+  const loadMoreWrap = document.getElementById('loadMoreWrap');
+
+  if (filtered.length === 0) {
+    cardWrap.classList.add('hidden');
+    tableWrap.classList.add('hidden');
+    emptyEl.classList.remove('hidden');
+    loadMoreWrap.classList.add('hidden');
+    return;
+  }
+
+  emptyEl.classList.add('hidden');
+
+  if (state.viewMode === 'card') {
+    tableWrap.classList.add('hidden');
+    cardWrap.classList.remove('hidden');
+    cardWrap.innerHTML = visible.map(renderBookCardHtml).join('');
+    cardWrap.querySelectorAll('[data-book-id]').forEach(el => {
+      el.addEventListener('click', () => openEditModal(el.dataset.bookId));
+    });
+  } else {
+    cardWrap.classList.add('hidden');
+    tableWrap.classList.remove('hidden');
+    document.getElementById('bookTableBody').innerHTML = visible.map(renderBookRowHtml).join('');
+    tableWrap.querySelectorAll('[data-book-id]').forEach(el => {
+      el.addEventListener('click', () => openEditModal(el.dataset.bookId));
+    });
+  }
+
+  if (filtered.length > state.visibleCount) {
+    loadMoreWrap.classList.remove('hidden');
+    document.getElementById('loadMoreBtn').textContent =
+      `さらに表示（残り ${filtered.length - state.visibleCount} 冊）`;
+  } else {
+    loadMoreWrap.classList.add('hidden');
+  }
+}
+
+function renderBookCardHtml(book) {
+  const locClass = (!book.location || book.location === '未設定') ? 'badge-location-unset' : 'badge-location';
+  const statusClass = book.status === '貸出中' ? 'badge-status-out' : 'badge-status-in';
+  const metaParts = [];
+  if (book.author) metaParts.push(`著者: ${escapeHtml(book.author)}`);
+  if (book.publisher) metaParts.push(`出版社: ${escapeHtml(book.publisher)}`);
+  if (book.year) metaParts.push(`${escapeHtml(book.year)}年`);
+  if (book.isbn) metaParts.push(`ISBN: ${escapeHtml(book.isbn)}`);
+
+  return `
+    <article class="book-card" data-book-id="${escapeHtml(book.id)}">
+      <div class="book-card-top">
+        <h3 class="book-title">${escapeHtml(book.title || '（無題）')}</h3>
+        <span class="book-id">${escapeHtml(book.id || '')}</span>
+      </div>
+      <div class="book-meta">${metaParts.map(p => `<span>${p}</span>`).join('')}</div>
+      <div class="badges">
+        <span class="badge ${locClass}">${escapeHtml(book.location || '未設定')}</span>
+        ${book.genre ? `<span class="badge badge-genre">${escapeHtml(book.genre)}</span>` : ''}
+        <span class="badge ${statusClass}">${escapeHtml(book.status || '在庫')}</span>
+      </div>
+    </article>
+  `;
+}
+
+function renderBookRowHtml(book) {
+  const locClass = (!book.location || book.location === '未設定') ? 'badge-location-unset' : 'badge-location';
+  const statusClass = book.status === '貸出中' ? 'badge-status-out' : 'badge-status-in';
+  return `
+    <tr data-book-id="${escapeHtml(book.id)}">
+      <td><strong>${escapeHtml(book.title || '（無題）')}</strong><br><span class="book-id">${escapeHtml(book.isbn || book.id || '')}</span></td>
+      <td>${escapeHtml(book.author || '')}</td>
+      <td>${escapeHtml(book.publisher || '')}${book.year ? `<br><span class="book-id">${escapeHtml(book.year)}年</span>` : ''}</td>
+      <td><span class="badge ${locClass}">${escapeHtml(book.location || '未設定')}</span></td>
+      <td>${book.genre ? `<span class="badge badge-genre">${escapeHtml(book.genre)}</span>` : '<span class="book-id">-</span>'}</td>
+      <td><span class="badge ${statusClass}">${escapeHtml(book.status || '在庫')}</span></td>
+    </tr>
+  `;
+}
+
+function setViewMode(mode) {
+  state.viewMode = mode;
+  updateViewToggleUI();
+  renderBookList();
+}
+
+function updateViewToggleUI() {
+  document.getElementById('viewCardBtn').classList.toggle('active', state.viewMode === 'card');
+  document.getElementById('viewTableBtn').classList.toggle('active', state.viewMode === 'table');
+}
+
+function resetFilters() {
+  state.filters = { query: '', location: '', genre: '', status: '', sort: 'updatedDesc' };
+  document.getElementById('searchInput').value = '';
+  document.getElementById('filterLocation').value = '';
+  document.getElementById('filterGenre').value = '';
+  document.getElementById('filterStatus').value = '';
+  document.getElementById('sortSelect').value = 'updatedDesc';
+  state.visibleCount = PAGE_SIZE;
+  renderSummaryChips();
+  renderBookList();
+}
+
+// ============================================================
+// 新規登録 & 複数書誌API相互参照
+// ============================================================
+
+async function lookupForAddForm(isbn) {
+  const banner = document.getElementById('lookupSourceBanner');
+  banner.classList.add('hidden');
+
+  setLoading(true, '複数の書誌データベースを相互参照中...');
+  try {
+    const res = await ApiClient.lookupBook(isbn);
+    if (!res.success) {
+      showToast(res.message || '書誌検索に失敗しました。', 'error');
+      return;
+    }
+
+    if (res.found && res.book) {
+      document.getElementById('addIsbn').value = res.book.isbn || isbn;
+      if (res.book.title) document.getElementById('addTitle').value = res.book.title;
+      if (res.book.author) document.getElementById('addAuthor').value = res.book.author;
+      if (res.book.publisher) document.getElementById('addPublisher').value = res.book.publisher;
+      if (res.book.year) document.getElementById('addYear').value = res.book.year;
+
+      banner.textContent = `参照元: ${res.sources.join(' + ')}（不足項目があれば手動で補完できます）`;
+      banner.classList.remove('hidden');
+      showToast('書誌情報を取得しました。', 'success');
+    } else {
+      showToast('書誌情報が見つかりませんでした。手動で入力してください。', 'warning');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function handleAddBookSubmit(e) {
+  e.preventDefault();
+  const bookData = {
+    isbn: document.getElementById('addIsbn').value.trim(),
+    title: document.getElementById('addTitle').value.trim(),
+    author: document.getElementById('addAuthor').value.trim(),
+    publisher: document.getElementById('addPublisher').value.trim(),
+    year: document.getElementById('addYear').value.trim(),
+    genre: document.getElementById('addGenre').value,
+    location: document.getElementById('addLocation').value || '未設定',
+    status: document.getElementById('addStatus').value || '在庫',
+    allowDuplicate: 'false'
+  };
+
+  if (!bookData.title) {
+    showToast('タイトルを入力してください。', 'warning');
+    return;
+  }
+
+  await submitAddBook(bookData);
+}
+
+async function submitAddBook(bookData) {
+  setLoading(true, 'スプレッドシートへ登録中...');
+  try {
+    const res = await ApiClient.addBook(bookData);
+    if (res.success && res.book) {
+      state.books.unshift(res.book);
+      ensureLocalMasters(res.book.genre, res.book.location);
+      refreshAllViews();
+      resetAddFormAfterSuccess();
+      showToast(`「${res.book.title}」を登録しました（ID: ${res.book.id}）。`, 'success');
+      return;
+    }
+
+    if (res.duplicate && Array.isArray(res.existingBooks)) {
+      openDuplicateModal(bookData, res.existingBooks);
+      return;
+    }
+
+    showToast(res.message || '登録に失敗しました。', 'error');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+function resetAddFormAfterSuccess() {
+  const keepContext = document.getElementById('keepLocationGenre').checked;
+  const savedLocation = document.getElementById('addLocation').value;
+  const savedGenre = document.getElementById('addGenre').value;
+
+  document.getElementById('addBookForm').reset();
+  document.getElementById('lookupSourceBanner').classList.add('hidden');
+
+  if (keepContext) {
+    document.getElementById('keepLocationGenre').checked = true;
+    document.getElementById('addLocation').value = savedLocation;
+    document.getElementById('addGenre').value = savedGenre;
+  }
+}
+
+function openDuplicateModal(bookData, existingBooks) {
+  state.pendingDuplicateBook = bookData;
+  const listEl = document.getElementById('duplicateList');
+  listEl.innerHTML = existingBooks.map(b => `
+    <li>
+      <strong>${escapeHtml(b.title)}</strong>（${escapeHtml(b.id || '')}）<br>
+      所蔵場所: <strong>${escapeHtml(b.location || '未設定')}</strong> ／
+      書籍の種類: <strong>${escapeHtml(b.genre || '未設定')}</strong> ／
+      状態: ${escapeHtml(b.status || '在庫')}
+    </li>
+  `).join('');
+  document.getElementById('duplicateModalBackdrop').classList.remove('hidden');
+}
+
+function closeDuplicateModal() {
+  state.pendingDuplicateBook = null;
+  document.getElementById('duplicateModalBackdrop').classList.add('hidden');
+}
+
+async function handleConfirmDuplicateAdd() {
+  if (!state.pendingDuplicateBook) return;
+  const payload = Object.assign({}, state.pendingDuplicateBook, { allowDuplicate: 'true' });
+  closeDuplicateModal();
+  await submitAddBook(payload);
+}
+
+// ============================================================
+// 編集・削除・個別補完モーダル
+// ============================================================
+
+function openEditModal(bookId) {
+  const book = state.books.find(b => b.id === bookId);
+  if (!book) return;
+
+  populateMasterSelects();
+  document.getElementById('editId').value = book.id || '';
+  document.getElementById('editIdDisplay').textContent = book.id || '';
+  document.getElementById('editIsbn').value = book.isbn || '';
+  document.getElementById('editTitle').value = book.title || '';
+  document.getElementById('editAuthor').value = book.author || '';
+  document.getElementById('editPublisher').value = book.publisher || '';
+  document.getElementById('editYear').value = book.year || '';
+  fillSelect('editLocation', state.locations, null, book.location || '未設定');
+  fillSelect('editGenre', state.genres, '（未選択）', book.genre || '');
+  document.getElementById('editStatus').value = book.status || '在庫';
+  document.getElementById('editUpdatedAt').textContent = book.updatedAt ? `最終更新: ${book.updatedAt}` : '';
+  document.getElementById('editSourceBanner').classList.add('hidden');
+
+  document.getElementById('editModalBackdrop').classList.remove('hidden');
+}
+
+function closeEditModal() {
+  document.getElementById('editModalBackdrop').classList.add('hidden');
+}
+
+async function handleUpdateBookSubmit(e) {
+  e.preventDefault();
+  const payload = {
+    id: document.getElementById('editId').value,
+    isbn: document.getElementById('editIsbn').value.trim(),
+    title: document.getElementById('editTitle').value.trim(),
+    author: document.getElementById('editAuthor').value.trim(),
+    publisher: document.getElementById('editPublisher').value.trim(),
+    year: document.getElementById('editYear').value.trim(),
+    genre: document.getElementById('editGenre').value,
+    location: document.getElementById('editLocation').value || '未設定',
+    status: document.getElementById('editStatus').value || '在庫'
+  };
+
+  if (!payload.title) {
+    showToast('タイトルを入力してください。', 'warning');
+    return;
+  }
+
+  setLoading(true, '変更を保存中...');
+  try {
+    const res = await ApiClient.updateBook(payload);
+    if (!res.success || !res.book) {
+      showToast(res.message || '更新に失敗しました。', 'error');
+      return;
+    }
+
+    const idx = state.books.findIndex(b => b.id === payload.id);
+    if (idx !== -1) state.books[idx] = res.book;
+    ensureLocalMasters(res.book.genre, res.book.location);
+    refreshAllViews();
+    closeEditModal();
+    showToast('書籍情報を更新しました。', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function handleDeleteBook() {
+  const id = document.getElementById('editId').value;
+  const title = document.getElementById('editTitle').value;
+  if (!id) return;
+
+  if (!confirm(`「${title}」（ID: ${id}）を削除しますか？\nこの操作は取り消せません。`)) {
+    return;
+  }
+
+  setLoading(true, '削除中...');
+  try {
+    const res = await ApiClient.deleteBook(id);
+    if (!res.success) {
+      showToast(res.message || '削除に失敗しました。', 'error');
+      return;
+    }
+
+    state.books = state.books.filter(b => b.id !== id);
+    refreshAllViews();
+    closeEditModal();
+    showToast('書籍を削除しました。', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function handleEnrichSingleBook() {
+  const isbn = document.getElementById('editIsbn').value.trim();
+  if (!isbn) {
+    showToast('補完するには ISBN コードが必要です。', 'warning');
+    return;
+  }
+
+  const banner = document.getElementById('editSourceBanner');
+  banner.classList.add('hidden');
+  setLoading(true, '複数の書誌データベースから不足情報を検索中...');
+  try {
+    const res = await ApiClient.lookupBook(isbn);
+    if (!res.success || !res.found || !res.book) {
+      showToast('該当する書誌情報が見つかりませんでした。', 'warning');
+      return;
+    }
+
+    const filled = [];
+    const fields = [
+      ['editTitle', 'title', 'タイトル'],
+      ['editAuthor', 'author', '著者'],
+      ['editPublisher', 'publisher', '出版社'],
+      ['editYear', 'year', '出版年']
+    ];
+
+    fields.forEach(([elId, key, label]) => {
+      const el = document.getElementById(elId);
+      if (!el.value.trim() && res.book[key]) {
+        el.value = res.book[key];
+        filled.push(label);
+      }
+    });
+
+    if (filled.length > 0) {
+      banner.textContent = `補完した項目: ${filled.join('・')}（参照元: ${res.sources.join(' + ')}）。問題なければ「変更を保存」を押してください。`;
+      banner.classList.remove('hidden');
+      showToast(`${filled.join('・')} を補完しました。`, 'success');
+    } else {
+      showToast('空欄の項目はすでに埋まっているか、追加情報が見つかりませんでした。');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+// ============================================================
+// マスタ管理（書籍の種類＝ジャンル / 所蔵場所）
+// ============================================================
+
+function renderMasterLists() {
+  renderMasterList('genre', state.genres, 'genreMasterList');
+  renderMasterList('location', state.locations, 'locationMasterList');
+}
+
+function renderMasterList(type, items, ulId) {
+  const ul = document.getElementById(ulId);
+  const countMap = {};
+  state.books.forEach(b => {
+    const key = type === 'genre' ? (b.genre || '') : (b.location || '未設定');
+    if (key) countMap[key] = (countMap[key] || 0) + 1;
+  });
+
+  if (items.length === 0) {
+    ul.innerHTML = '<li class="master-item"><span class="book-id">まだ登録がありません</span></li>';
+    return;
+  }
+
+  ul.innerHTML = items.map(name => {
+    const count = countMap[name] || 0;
+    const isProtected = type === 'location' && name === '未設定';
+    return `
+      <li class="master-item">
+        <div class="master-item-name">
+          <span>${escapeHtml(name)}</span>
+          <span class="master-count">${count}冊</span>
+        </div>
+        <div class="master-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-rename-type="${type}" data-master-name="${escapeHtml(name)}">名前変更</button>
+          ${isProtected ? '' : `<button type="button" class="btn btn-ghost btn-sm" data-delete-type="${type}" data-master-name="${escapeHtml(name)}" data-master-count="${count}">削除</button>`}
+        </div>
+      </li>
+    `;
+  }).join('');
+
+  ul.querySelectorAll('[data-rename-type]').forEach(btn => {
+    btn.addEventListener('click', () => handleRenameMaster(btn.dataset.renameType, btn.dataset.masterName));
+  });
+  ul.querySelectorAll('[data-delete-type]').forEach(btn => {
+    btn.addEventListener('click', () =>
+      requestDeleteMaster(btn.dataset.deleteType, btn.dataset.masterName, Number(btn.dataset.masterCount || 0))
+    );
+  });
+}
+
+async function handleAddMaster(e, type) {
+  e.preventDefault();
+  const inputId = type === 'genre' ? 'newGenreInput' : 'newLocationInput';
+  const input = document.getElementById(inputId);
+  const name = input.value.trim();
+  if (!name) return;
+
+  setLoading(true, '追加中...');
+  try {
+    const res = await ApiClient.addMaster(type, name);
+    if (!res.success) {
+      showToast(res.message || '追加に失敗しました。', 'error');
+      return;
+    }
+
+    if (type === 'genre') state.genres = res.items;
+    else state.locations = res.items;
+
+    input.value = '';
+    refreshAllViews();
+    showToast(res.message || '追加しました。', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function handleRenameMaster(type, oldName) {
+  const label = type === 'genre' ? '書籍の種類（ジャンル）' : '所蔵場所';
+  const newName = prompt(`${label}「${oldName}」の新しい名前を入力してください。\n（該当する登録済み書籍も自動で一括変更されます）`, oldName);
+  if (newName === null) return;
+
+  const trimmed = newName.trim();
+  if (!trimmed || trimmed === oldName) return;
+
+  setLoading(true, '名前を変更中（書籍データも一括更新）...');
+  try {
+    const res = await ApiClient.renameMaster(type, oldName, trimmed);
+    if (!res.success) {
+      showToast(res.message || '変更に失敗しました。', 'error');
+      return;
+    }
+
+    if (type === 'genre') {
+      state.genres = res.items;
+      state.books.forEach(b => { if (b.genre === oldName) b.genre = trimmed; });
+      if (state.filters.genre === oldName) state.filters.genre = trimmed;
+    } else {
+      state.locations = res.items;
+      state.books.forEach(b => { if (b.location === oldName) b.location = trimmed; });
+      if (state.filters.location === oldName) state.filters.location = trimmed;
+    }
+
+    refreshAllViews();
+    showToast(res.message || '名前を変更しました。', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function requestDeleteMaster(type, name, count) {
+  if (count === 0) {
+    if (!confirm(`「${name}」を削除しますか？`)) return;
+    await executeDeleteMaster(type, name, '', true);
+    return;
+  }
+
+  state.pendingDeleteMaster = { type, name, count };
+  const label = type === 'genre' ? '書籍の種類' : '所蔵場所';
+  document.getElementById('deleteMasterMessage').textContent =
+    `${label}「${name}」は現在 ${count} 冊の書籍に設定されています。削除後の移行先を選んでください。`;
+
+  const candidates = (type === 'genre' ? state.genres : state.locations).filter(item => item !== name);
+  const emptyOption = type === 'genre' ? '（空欄にする）' : null;
+  const defaultMigrate = type === 'location' ? '未設定' : '';
+  fillSelect('deleteMasterMigrateSelect', candidates, emptyOption, defaultMigrate);
+
+  document.getElementById('deleteMasterModalBackdrop').classList.remove('hidden');
+}
+
+function closeDeleteMasterModal() {
+  state.pendingDeleteMaster = null;
+  document.getElementById('deleteMasterModalBackdrop').classList.add('hidden');
+}
+
+async function handleConfirmDeleteMaster() {
+  if (!state.pendingDeleteMaster) return;
+  const { type, name } = state.pendingDeleteMaster;
+  const migrateTo = document.getElementById('deleteMasterMigrateSelect').value;
+  closeDeleteMasterModal();
+  await executeDeleteMaster(type, name, migrateTo, true);
+}
+
+async function executeDeleteMaster(type, name, migrateTo, force) {
+  setLoading(true, '削除処理中...');
+  try {
+    const res = await ApiClient.deleteMaster(type, name, migrateTo, force);
+    if (!res.success) {
+      showToast(res.message || '削除に失敗しました。', 'error');
+      return;
+    }
+
+    const replacement = migrateTo || (type === 'location' ? '未設定' : '');
+    if (type === 'genre') {
+      state.genres = res.items;
+      state.books.forEach(b => { if (b.genre === name) b.genre = replacement; });
+      if (state.filters.genre === name) state.filters.genre = '';
+    } else {
+      state.locations = res.items;
+      state.books.forEach(b => { if (b.location === name) b.location = replacement; });
+      if (state.filters.location === name) state.filters.location = '';
+    }
+
+    refreshAllViews();
+    showToast(res.message || '削除しました。', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+// ============================================================
+// 設定・既存データ一括補完
+// ============================================================
+
+function renderSettingsInfo() {
+  // 有効な書誌ソース表示
+  const sourceList = [
+    ['openBD', state.sourcesEnabled.openBD !== false],
+    ['国立国会図書館 (NDL)', state.sourcesEnabled.ndl !== false],
+    ['CiNii Books', Boolean(state.sourcesEnabled.cinii)],
+    ['Google Books', state.sourcesEnabled.googleBooks !== false],
+    ['Open Library', state.sourcesEnabled.openLibrary !== false]
+  ];
+  document.getElementById('enabledSourcesBadges').innerHTML = sourceList
+    .map(([name, active]) =>
+      `<span class="badge ${active ? 'badge-status-in' : 'badge-source'}">${escapeHtml(name)}: ${active ? '有効' : '未設定'}</span>`
+    )
+    .join('');
+
+  // 不足書誌情報の件数を算出
+  const missingCount = state.books.filter(b =>
+    b.isbn && (!b.title || !b.author || !b.publisher || !b.year)
+  ).length;
+
+  document.getElementById('missingMetadataSummary').textContent =
+    `現在、ISBN があり「タイトル・著者・出版社・出版年」のいずれかが空欄の書籍は ${missingCount} 冊です。`;
+  document.getElementById('runEnrichBatchBtn').disabled = missingCount === 0;
+}
+
+async function handleRunEnrichBatch() {
+  setLoading(true, '既存データの不足書誌情報を最大15件補完中...');
+  try {
+    const res = await ApiClient.enrichBooks(15, state.enrichNextIndex);
+    if (!res.success) {
+      showToast(res.message || '補完処理に失敗しました。', 'error');
+      return;
+    }
+
+    // 補完で空欄が解消された行は次回リストから減るため、未解消件数分だけ次回の開始位置を進める
+    const unresolvedInBatch = Math.max((res.processed || 0) - (res.updated || 0), 0);
+    state.enrichNextIndex = res.remaining > 0 ? state.enrichNextIndex + unresolvedInBatch : 0;
+
+    const logBox = document.getElementById('enrichLogBox');
+    logBox.classList.remove('hidden');
+    const summaryHtml = `<div class="enrich-log-item"><strong>${escapeHtml(res.message)}</strong></div>`;
+    const itemsHtml = (res.details || []).map(d =>
+      `<div class="enrich-log-item">「${escapeHtml(d.title)}」(${escapeHtml(d.isbn)}) → ${escapeHtml(d.filledFields.join('・'))} を補完 [${escapeHtml(d.sources.join(' + '))}]</div>`
+    ).join('');
+    logBox.innerHTML = summaryHtml + itemsHtml + logBox.innerHTML;
+
+    // 補完結果を最新一覧に反映
+    await loadInitialData(false);
+    showToast(res.message, 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+// ============================================================
+// ユーティリティ
+// ============================================================
+
+function ensureLocalMasters(genre, location) {
+  if (genre && state.genres.indexOf(genre) === -1) state.genres.push(genre);
+  if (location && state.locations.indexOf(location) === -1) state.locations.push(location);
+}
+
+function normalizeSearchText(str) {
+  return String(str || '').normalize('NFKC').toLowerCase().trim();
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function setLoading(isLoading, message = '処理中...') {
+  const overlay = document.getElementById('loadingOverlay');
+  document.getElementById('loadingText').textContent = message;
+  overlay.classList.toggle('hidden', !isLoading);
+}
+
+function showToast(message, type = 'info') {
+  const container = document.getElementById('toastContainer');
+  const toast = document.createElement('div');
+  toast.className = `toast ${type !== 'info' ? `toast-${type}` : ''}`;
+  toast.textContent = message;
+  container.appendChild(toast);
+  setTimeout(() => {
+    toast.remove();
+  }, 3800);
+}
