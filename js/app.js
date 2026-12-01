@@ -1,7 +1,9 @@
 import { ApiClient } from './api.js';
 import { BarcodeScanner } from './scanner.js';
+import { decodeCsvFile, parseCsvText, extractBooklogEntries, buildImportPlan } from './booklog.js';
 
 const PAGE_SIZE = 50;
+const BOOKLOG_CHUNK_SIZE = 100;
 
 const state = {
   books: [],
@@ -20,7 +22,10 @@ const state = {
   },
   pendingDuplicateBook: null,
   pendingDeleteMaster: null,
-  enrichNextIndex: 0
+  enrichNextIndex: 0,
+  booklogRawEntries: [],
+  booklogFileInfo: null,
+  booklogPlan: null
 };
 
 let scanner = null;
@@ -141,8 +146,15 @@ function bindEvents() {
   document.getElementById('cancelDeleteMasterBtn').addEventListener('click', closeDeleteMasterModal);
   document.getElementById('confirmDeleteMasterBtn').addEventListener('click', handleConfirmDeleteMaster);
 
-  // 設定・一括補完・ログアウト
+  // 設定・一括補完・ブクログCSV取り込み・ログアウト
   document.getElementById('runEnrichBatchBtn').addEventListener('click', handleRunEnrichBatch);
+  document.getElementById('booklogCsvFile').addEventListener('change', handleBooklogFileSelect);
+  document.getElementById('booklogDefaultLocation').addEventListener('change', refreshBooklogPreview);
+  document.getElementById('booklogDuplicatePolicy').addEventListener('change', refreshBooklogPreview);
+  document.getElementById('booklogImportCategory').addEventListener('change', refreshBooklogPreview);
+  document.getElementById('booklogExcludeWantToRead').addEventListener('change', refreshBooklogPreview);
+  document.getElementById('runBooklogImportBtn').addEventListener('click', handleRunBooklogImport);
+  document.getElementById('clearBooklogBtn').addEventListener('click', clearBooklogImportState);
   document.getElementById('logoutBtn').addEventListener('click', handleLogout);
 }
 
@@ -300,6 +312,13 @@ function populateMasterSelects() {
   // 編集モーダル用ドロップダウン
   fillSelect('editLocation', state.locations, null, document.getElementById('editLocation').value);
   fillSelect('editGenre', state.genres, '（未選択）', document.getElementById('editGenre').value);
+
+  // ブクログ取り込み初期所蔵場所ドロップダウン（デフォルトは「未設定」）
+  const booklogLocEl = document.getElementById('booklogDefaultLocation');
+  if (booklogLocEl) {
+    const currentBooklogLoc = booklogLocEl.value || (state.locations.includes('未設定') ? '未設定' : (state.locations[0] || '未設定'));
+    fillSelect('booklogDefaultLocation', state.locations, null, currentBooklogLoc);
+  }
 }
 
 function fillSelect(selectId, items, emptyLabel, selectedValue) {
@@ -1079,6 +1098,198 @@ async function handleRunEnrichBatch() {
     showToast(err.message, 'error');
   } finally {
     setLoading(false);
+  }
+}
+
+// ============================================================
+// ブクログ (Booklog) CSV 一括取り込み
+// ============================================================
+
+async function handleBooklogFileSelect(e) {
+  const file = e.target.files && e.target.files[0];
+  if (!file) {
+    clearBooklogImportState();
+    return;
+  }
+
+  setLoading(true, 'CSV ファイルを解析中...');
+  try {
+    const { text, encoding } = await decodeCsvFile(file);
+    const rows = parseCsvText(text);
+    const parsed = extractBooklogEntries(rows);
+
+    if (parsed.entries.length === 0) {
+      clearBooklogImportState();
+      showToast('取り込み可能な書籍データが見つかりませんでした。ブクログの「データのエクスポート」から取得した CSV かご確認ください。', 'warning');
+      return;
+    }
+
+    state.booklogRawEntries = parsed.entries;
+    state.booklogFileInfo = {
+      name: file.name,
+      encoding,
+      format: parsed.format,
+      totalRows: parsed.totalRawRows,
+      validCount: parsed.entries.length
+    };
+
+    document.getElementById('booklogImportLog').classList.add('hidden');
+    document.getElementById('booklogImportLog').innerHTML = '';
+    refreshBooklogPreview();
+    showToast(`${parsed.entries.length} 件の書籍データを読み込みました。プレビューを確認してください。`, 'success');
+  } catch (err) {
+    clearBooklogImportState();
+    showToast(`CSV の読み込みに失敗しました: ${err.message}`, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+function getBooklogOptions() {
+  return {
+    defaultLocation: document.getElementById('booklogDefaultLocation').value || '未設定',
+    duplicatePolicy: document.getElementById('booklogDuplicatePolicy').value || 'skip',
+    importCategoryAsGenre: document.getElementById('booklogImportCategory').checked,
+    excludeWantToRead: document.getElementById('booklogExcludeWantToRead').checked
+  };
+}
+
+function refreshBooklogPreview() {
+  const previewArea = document.getElementById('booklogPreviewArea');
+  if (!state.booklogRawEntries.length || !state.booklogFileInfo) {
+    previewArea.classList.add('hidden');
+    return;
+  }
+
+  const options = getBooklogOptions();
+  const plan = buildImportPlan(state.booklogRawEntries, state.books, options);
+  state.booklogPlan = plan;
+
+  const info = state.booklogFileInfo;
+  document.getElementById('booklogFileMeta').textContent =
+    `ファイル: ${info.name}（文字コード: ${info.encoding} ／ 有効データ: ${info.validCount} 冊）`;
+
+  const dupLabel = options.duplicatePolicy === 'skip' ? '重複スキップ' : '重複（2冊目登録）';
+  document.getElementById('booklogSummaryBadges').innerHTML = [
+    `<span class="badge badge-status-in">取り込み対象: ${plan.toImport.length} 冊</span>`,
+    `<span class="badge badge-location-unset">${dupLabel}: ${plan.duplicates.length} 冊</span>`,
+    `<span class="badge badge-source">除外（読みたい）: ${plan.excluded.length} 冊</span>`
+  ].join('');
+
+  const previewSlice = plan.toImport.slice(0, 20);
+  const tbody = document.getElementById('booklogPreviewBody');
+  if (previewSlice.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:#64748b;">取り込み対象の書籍がありません（すべて重複または除外済み）。</td></tr>';
+  } else {
+    tbody.innerHTML = previewSlice.map(b => `
+      <tr>
+        <td>
+          <strong>${escapeHtml(b.title)}</strong>
+          ${b._isDuplicate ? ' <span class="badge badge-location-unset">2冊目</span>' : ''}
+          <br><span class="book-id">${escapeHtml(b.isbn || 'ISBNなし')}</span>
+        </td>
+        <td>${escapeHtml(b.author || '')}</td>
+        <td>${escapeHtml(b.publisher || '')}${b.year ? `<br><span class="book-id">${escapeHtml(b.year)}年</span>` : ''}</td>
+        <td>${b.genre ? `<span class="badge badge-genre">${escapeHtml(b.genre)}</span>` : '<span class="book-id">-</span>'}</td>
+        <td><span class="badge ${b.location === '未設定' ? 'badge-location-unset' : 'badge-location'}">${escapeHtml(b.location)}</span></td>
+      </tr>
+    `).join('');
+  }
+
+  document.getElementById('booklogPreviewNote').textContent =
+    plan.toImport.length > 20
+      ? `取り込み対象 ${plan.toImport.length} 冊のうち先頭 20 冊を表示しています。`
+      : '';
+
+  const runBtn = document.getElementById('runBooklogImportBtn');
+  runBtn.disabled = plan.toImport.length === 0;
+  runBtn.textContent = plan.toImport.length > 0
+    ? `${plan.toImport.length} 冊を取り込む`
+    : '取り込み対象がありません';
+
+  previewArea.classList.remove('hidden');
+}
+
+function clearBooklogImportState() {
+  state.booklogRawEntries = [];
+  state.booklogFileInfo = null;
+  state.booklogPlan = null;
+  const fileInput = document.getElementById('booklogCsvFile');
+  if (fileInput) fileInput.value = '';
+  document.getElementById('booklogPreviewArea').classList.add('hidden');
+  document.getElementById('booklogProgressWrap').classList.add('hidden');
+}
+
+async function handleRunBooklogImport() {
+  if (!state.booklogPlan || state.booklogPlan.toImport.length === 0) return;
+
+  const options = getBooklogOptions();
+  const items = state.booklogPlan.toImport.map(b => ({
+    isbn: b.isbn,
+    title: b.title,
+    author: b.author,
+    publisher: b.publisher,
+    year: b.year,
+    genre: b.genre,
+    location: b.location,
+    status: b.status
+  }));
+
+  if (!confirm(`ブクログから ${items.length} 冊をスプレッドシートへ取り込みます。よろしいですか？`)) {
+    return;
+  }
+
+  const runBtn = document.getElementById('runBooklogImportBtn');
+  const clearBtn = document.getElementById('clearBooklogBtn');
+  const progressWrap = document.getElementById('booklogProgressWrap');
+  const progressBar = document.getElementById('booklogProgressBar');
+  const progressText = document.getElementById('booklogProgressText');
+  const logBox = document.getElementById('booklogImportLog');
+
+  runBtn.disabled = true;
+  clearBtn.disabled = true;
+  progressWrap.classList.remove('hidden');
+  logBox.classList.remove('hidden');
+  logBox.innerHTML = '';
+
+  let totalAdded = 0;
+  let totalSkipped = 0;
+  const totalChunks = Math.ceil(items.length / BOOKLOG_CHUNK_SIZE);
+
+  try {
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * BOOKLOG_CHUNK_SIZE;
+      const chunk = items.slice(start, start + BOOKLOG_CHUNK_SIZE);
+      const processedBefore = start;
+      const percent = Math.round((processedBefore / items.length) * 100);
+      progressBar.style.width = `${percent}%`;
+      progressText.textContent = `取り込み中... (${i + 1} / ${totalChunks} 回目：${start + 1}〜${start + chunk.length} 件目 / 全 ${items.length} 件)`;
+
+      const res = await ApiClient.bulkAddBooks(chunk, options.duplicatePolicy);
+      if (!res.success) {
+        logBox.innerHTML += `<div class="enrich-log-item" style="color:#b91c1c;"><strong>エラー（${i + 1}回目）:</strong> ${escapeHtml(res.message || '取り込みに失敗しました')}</div>`;
+        showToast(res.message || '取り込み中にエラーが発生しました。', 'error');
+        break;
+      }
+
+      totalAdded += Number(res.addedCount || 0);
+      totalSkipped += Number(res.skippedCount || 0);
+      logBox.innerHTML += `<div class="enrich-log-item">${i + 1} / ${totalChunks} 回目完了：登録 ${res.addedCount || 0} 冊（スキップ ${res.skippedCount || 0} 冊）</div>`;
+    }
+
+    progressBar.style.width = '100%';
+    progressText.textContent = `取り込み完了！合計 ${totalAdded} 冊を登録しました（スキップ ${totalSkipped} 冊）。`;
+    logBox.innerHTML = `<div class="enrich-log-item"><strong>取り込み完了：合計 ${totalAdded} 冊登録 ／ ${totalSkipped} 冊スキップ</strong></div>` + logBox.innerHTML;
+
+    await loadInitialData(false);
+    refreshBooklogPreview();
+    showToast(`ブクログから ${totalAdded} 冊を取り込みました！`, 'success');
+  } catch (err) {
+    logBox.innerHTML += `<div class="enrich-log-item" style="color:#b91c1c;"><strong>通信エラー:</strong> ${escapeHtml(err.message)}</div>`;
+    showToast(`取り込み中にエラーが発生しました: ${err.message}`, 'error');
+  } finally {
+    runBtn.disabled = false;
+    clearBtn.disabled = false;
   }
 }
 

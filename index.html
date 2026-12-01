@@ -239,7 +239,77 @@
 
         <div class="panel">
           <h2 class="panel-title">ブクログ（Booklog）CSV 取り込み</h2>
-          <p class="panel-desc">次のステップ（Phase 5）で、ブクログからエクスポートした CSV を読み込んで一括取り込みする機能をここに追加予定です。</p>
+          <p class="panel-desc">
+            ブクログからエクスポートした CSV ファイル（Shift_JIS / UTF-8 両対応）を読み込み、タイトル・著者・出版社・発行年・ISBN・カテゴリ（書籍の種類）を一括取り込みします。
+          </p>
+          <div class="info-note">
+            <strong>CSV の取得手順：</strong> PC 版ブクログにログイン → 右上メニュー「設定」→「データのエクスポート」から CSV をダウンロードしてください。
+          </div>
+
+          <div class="form-group">
+            <label for="booklogCsvFile">ブクログ CSV ファイルを選択</label>
+            <input type="file" id="booklogCsvFile" class="input file-input" accept=".csv,text/csv">
+          </div>
+
+          <div class="form-grid">
+            <div class="form-group">
+              <label for="booklogDefaultLocation">取り込み時の初期「所蔵場所」</label>
+              <select id="booklogDefaultLocation" class="select"></select>
+            </div>
+            <div class="form-group">
+              <label for="booklogDuplicatePolicy">すでに登録済みの書籍（重複）の扱い</label>
+              <select id="booklogDuplicatePolicy" class="select">
+                <option value="skip">重複はスキップする（おすすめ）</option>
+                <option value="allow">重複も2冊目として登録する</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group booklog-checkboxes">
+            <label class="checkbox-row">
+              <input type="checkbox" id="booklogImportCategory" checked>
+              <span>ブクログの「カテゴリ」を「書籍の種類（ジャンル）」に引き継ぐ</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="booklogExcludeWantToRead" checked>
+              <span>読書状況が「読みたい」（未所有）の本を除外する</span>
+            </label>
+          </div>
+
+          <div id="booklogPreviewArea" class="hidden">
+            <div id="booklogFileMeta" class="source-banner"></div>
+            <div id="booklogSummaryBadges" class="badges" style="margin-bottom: 12px;"></div>
+
+            <div class="book-table-wrap booklog-preview-wrap">
+              <table class="book-table">
+                <thead>
+                  <tr>
+                    <th>タイトル / ISBN</th>
+                    <th>著者</th>
+                    <th>出版社 / 発行年</th>
+                    <th>書籍の種類</th>
+                    <th>所蔵場所</th>
+                  </tr>
+                </thead>
+                <tbody id="booklogPreviewBody"></tbody>
+              </table>
+            </div>
+            <p id="booklogPreviewNote" class="panel-desc" style="margin-top:8px;"></p>
+
+            <div class="booklog-actions">
+              <button type="button" id="runBooklogImportBtn" class="btn btn-primary">取り込みを実行する</button>
+              <button type="button" id="clearBooklogBtn" class="btn btn-secondary">選択をクリア</button>
+            </div>
+          </div>
+
+          <div id="booklogProgressWrap" class="progress-wrap hidden">
+            <div class="progress-track">
+              <div id="booklogProgressBar" class="progress-bar" style="width: 0%;"></div>
+            </div>
+            <div id="booklogProgressText" class="progress-text">準備中...</div>
+          </div>
+
+          <div id="booklogImportLog" class="enrich-log hidden"></div>
         </div>
 
         <div class="panel">

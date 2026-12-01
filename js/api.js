@@ -91,6 +91,13 @@ export const ApiClient = {
     return this.request('addBook', bookData);
   },
 
+  bulkAddBooks(books, duplicatePolicy = 'skip') {
+    return this.request('bulkAddBooks', {
+      books: JSON.stringify(books),
+      duplicatePolicy
+    });
+  },
+
   updateBook(bookData) {
     return this.request('updateBook', bookData);
   },
