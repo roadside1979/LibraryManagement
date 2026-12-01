@@ -7,7 +7,9 @@ import {
   parseExternalBookText,
   fetchCiNiiFromUrlDirectly,
   searchCiNiiDirectly,
-  buildBookExtractBookmarklet
+  buildBookExtractBookmarklet,
+  convertIsbn10To13,
+  fetchOpenBdBatchDirectly
 } from './external-parser.js';
 
 const PAGE_SIZE = 50;
@@ -32,6 +34,9 @@ const state = {
   pendingDuplicateBook: null,
   pendingDeleteMaster: null,
   enrichNextIndex: 0,
+  enrichRunning: false,
+  enrichStopRequested: false,
+  enrichAttemptedIds: new Set(),
   booklogRawEntries: [],
   booklogFileInfo: null,
   booklogPlan: null,
@@ -182,9 +187,12 @@ function bindEvents() {
   // 設定・一括補完・ブクログCSV取り込み・ログアウト
   document.getElementById('enrichAllowTitleAuthor').addEventListener('change', () => {
     state.enrichNextIndex = 0;
+    state.enrichAttemptedIds.clear();
     renderSettingsInfo();
   });
-  document.getElementById('runEnrichBatchBtn').addEventListener('click', handleRunEnrichBatch);
+  document.getElementById('runEnrichAutoBtn').addEventListener('click', () => runEnrichProcess(true));
+  document.getElementById('runEnrichBatchBtn').addEventListener('click', () => runEnrichProcess(false));
+  document.getElementById('stopEnrichBtn').addEventListener('click', handleStopEnrich);
   document.getElementById('showMissingBooksBtn').addEventListener('click', () => {
     resetFilters();
     state.filters.missingOnly = true;
@@ -634,7 +642,8 @@ async function fetchOpenBdDirectly(isbn) {
 }
 
 async function lookupBookHybrid(rawIsbn) {
-  const isbn = String(rawIsbn || '').replace(/[-\s]/g, '').toUpperCase().trim();
+  const cleanIsbn = String(rawIsbn || '').replace(/[-\s]/g, '').toUpperCase().trim();
+  const isbn = convertIsbn10To13(cleanIsbn) || cleanIsbn;
   const merged = { isbn, title: '', author: '', publisher: '', year: '' };
   const sources = [];
 
@@ -1161,38 +1170,265 @@ function renderSettingsInfo() {
   document.getElementById('missingMetadataSummary').textContent = allowTitleAuthor
     ? `補完候補: ${totalTargets} 冊（ISBNあり不足: ${missingWithIsbn} 冊 ／ ISBNなし［タイトル＋著者あり］: ${missingWithoutIsbn} 冊）`
     : `補完候補: ${missingWithIsbn} 冊（ISBNがあり「タイトル・著者・出版社・出版年」のいずれかが空欄の書籍。他にISBNなし［タイトル＋著者あり］が ${missingWithoutIsbn} 冊あります）`;
-  document.getElementById('runEnrichBatchBtn').disabled = totalTargets === 0;
+
+  if (!state.enrichRunning) {
+    document.getElementById('runEnrichAutoBtn').disabled = totalTargets === 0;
+    document.getElementById('runEnrichBatchBtn').disabled = totalTargets === 0;
+  }
 }
 
-async function handleRunEnrichBatch() {
+function handleStopEnrich() {
+  if (!state.enrichRunning) return;
+  state.enrichStopRequested = true;
+  const stopBtn = document.getElementById('stopEnrichBtn');
+  stopBtn.disabled = true;
+  stopBtn.textContent = '停止中...';
+  showToast('現在処理中の1冊が完了次第、安全に停止します。');
+}
+
+function getEnrichTargetBooks(allowTitleAuthor) {
+  return state.books.filter(b => {
+    if (!b.id || state.enrichAttemptedIds.has(b.id)) return false;
+    const hasIsbn = Boolean(b.isbn);
+    if (hasIsbn) {
+      return !b.title || !b.author || !b.publisher || !b.year;
+    }
+    if (allowTitleAuthor && b.title && b.author) {
+      return !b.isbn || !b.publisher || !b.year;
+    }
+    return false;
+  });
+}
+
+function isHighConfidenceFrontendMatch(book, candidate) {
+  if (!candidate || !candidate.title) return false;
+  const cleanMatch = (s) => normalizeSearchText(s).replace(/[\s:：・\-―—.,、。()（）「」『』《》\[\]\/／]+/g, '');
+  const rFull = cleanMatch(book.title);
+  const rShort = cleanMatch(stripSubtitle(book.title));
+  const cFull = cleanMatch(candidate.title);
+  const cShort = cleanMatch(stripSubtitle(candidate.title));
+
+  const titleOk = [rFull, rShort].filter(Boolean).some(a =>
+    [cFull, cShort].filter(Boolean).some(b =>
+      a === b || (a.length >= 4 && (b.includes(a) || a.includes(b)))
+    )
+  );
+  if (!titleOk) return false;
+
+  const rAuth = cleanMatch(book.author);
+  const cAuth = cleanMatch(candidate.author);
+  if (!rAuth || !cAuth) return false;
+  const prefix = rAuth.slice(0, Math.min(rAuth.length, 2));
+  return cAuth.includes(rAuth) || rAuth.includes(cAuth) || (prefix.length >= 2 && cAuth.includes(prefix));
+}
+
+function sleepMs(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * ブラウザ主導ハイブリッド一括補完（openBD 一括取得 + ブラウザ直接 CiNii + GAS フォールバック）
+ * continuous=true の場合は 15 件ずつ自動で全候補を連続実行（「停止」ボタンでいつでも安全停止可）。
+ */
+async function runEnrichProcess(continuous) {
+  if (state.enrichRunning) return;
+
   const allowTitleAuthor = document.getElementById('enrichAllowTitleAuthor')?.checked || false;
-  setLoading(true, '既存データの不足書誌情報を最大15件補完中...');
+  let initialTargets = getEnrichTargetBooks(allowTitleAuthor);
+
+  // 全件1周し終わっていたら確認済みセットをリセットして最初からやり直す
+  if (initialTargets.length === 0 && state.enrichAttemptedIds.size > 0) {
+    state.enrichAttemptedIds.clear();
+    initialTargets = getEnrichTargetBooks(allowTitleAuthor);
+  }
+
+  if (initialTargets.length === 0) {
+    showToast('補完対象の書籍はありません。');
+    return;
+  }
+
+  state.enrichRunning = true;
+  state.enrichStopRequested = false;
+
+  const autoBtn = document.getElementById('runEnrichAutoBtn');
+  const batchBtn = document.getElementById('runEnrichBatchBtn');
+  const stopBtn = document.getElementById('stopEnrichBtn');
+  const allowChk = document.getElementById('enrichAllowTitleAuthor');
+  const progressWrap = document.getElementById('enrichProgressWrap');
+  const progressBar = document.getElementById('enrichProgressBar');
+  const progressText = document.getElementById('enrichProgressText');
+  const logBox = document.getElementById('enrichLogBox');
+
+  autoBtn.disabled = true;
+  batchBtn.disabled = true;
+  allowChk.disabled = true;
+  stopBtn.classList.remove('hidden');
+  stopBtn.disabled = false;
+  stopBtn.textContent = '⏹ 停止';
+  progressWrap.classList.remove('hidden');
+  logBox.classList.remove('hidden');
+
+  const totalAtStart = continuous ? initialTargets.length : Math.min(initialTargets.length, 15);
+  let totalProcessed = 0;
+  let totalUpdated = 0;
+  let batchNumber = 0;
+
+  const prependLog = (html) => {
+    logBox.innerHTML = `<div class="enrich-log-item">${html}</div>` + logBox.innerHTML;
+  };
+
   try {
-    const res = await ApiClient.enrichBooks(15, state.enrichNextIndex, allowTitleAuthor);
-    if (!res.success) {
-      showToast(res.message || '補完処理に失敗しました。', 'error');
-      return;
+    while (!state.enrichStopRequested) {
+      const remainingTargets = getEnrichTargetBooks(allowTitleAuthor);
+      if (remainingTargets.length === 0) break;
+
+      batchNumber += 1;
+      const batch = remainingTargets.slice(0, 15);
+      progressText.textContent = `バッチ ${batchNumber}: openBD で最大 ${batch.length} 冊を一括照会中...`;
+
+      // 1. openBD を1回のバッチリクエストで一括取得（超高速・日本の書籍に強い）
+      const batchIsbns = batch.map(b => b.isbn).filter(Boolean);
+      const openBdMap = await fetchOpenBdBatchDirectly(batchIsbns);
+
+      for (let i = 0; i < batch.length; i++) {
+        if (state.enrichStopRequested) break;
+
+        const book = batch[i];
+        totalProcessed += 1;
+        const pct = Math.min(100, Math.round((totalProcessed / Math.max(totalAtStart, totalProcessed)) * 100));
+        progressBar.style.width = `${pct}%`;
+        progressText.textContent = `${continuous ? '自動連続補完中' : '15件補完中'}: ${totalProcessed} / ${totalAtStart} 冊処理中（補完成功: ${totalUpdated} 冊） — 「${book.title || book.isbn}」`;
+
+        const isbn13 = convertIsbn10To13(book.isbn);
+        const foundData = { isbn: '', title: '', author: '', publisher: '', year: '' };
+        const usedSources = [];
+
+        const mergeSource = (srcData, srcName) => {
+          if (!srcData) return;
+          let contributed = false;
+          ['isbn', 'title', 'author', 'publisher', 'year'].forEach(key => {
+            if (!book[key] && !foundData[key] && srcData[key]) {
+              foundData[key] = srcData[key];
+              contributed = true;
+            }
+          });
+          if (contributed && usedSources.indexOf(srcName) === -1) {
+            usedSources.push(srcName);
+          }
+        };
+
+        const stillMissingNeeded = () =>
+          (!book.title && !foundData.title) ||
+          (!book.author && !foundData.author) ||
+          (!book.publisher && !foundData.publisher) ||
+          (!book.year && !foundData.year);
+
+        if (isbn13) {
+          // ① openBD バッチ結果
+          if (openBdMap.has(isbn13)) {
+            mergeSource(openBdMap.get(isbn13), 'openBD');
+          }
+          // ② ブラウザ直接 CiNii Books (ISBN)
+          if (stillMissingNeeded()) {
+            const ciniiByIsbn = await searchCiNiiDirectly({ isbn: isbn13, count: 1 });
+            if (ciniiByIsbn.length > 0) {
+              mergeSource(ciniiByIsbn[0], 'CiNii');
+            }
+          }
+          // ③ GAS 側フォールバック（NDL SRU / Google Books / Open Library）
+          if (stillMissingNeeded()) {
+            try {
+              const gasRes = await ApiClient.lookupBook(isbn13);
+              if (gasRes && gasRes.success && gasRes.found && gasRes.book) {
+                mergeSource(gasRes.book, (gasRes.sources || ['GAS']).join('+'));
+              }
+            } catch (_) {
+              // ignore single book GAS error
+            }
+          }
+        }
+
+        // ④ ISBN なし（または非ISBN/ASINで空振り）かつタイトル＋著者あり → CiNii 直接検索
+        if (allowTitleAuthor && book.title && book.author && (stillMissingNeeded() || !book.isbn)) {
+          const cleanT = stripSubtitle(book.title) || book.title;
+          const variants = buildKanjiVariants(cleanT).slice(0, 2);
+          for (let vIdx = 0; vIdx < variants.length; vIdx++) {
+            const ciniiList = await searchCiNiiDirectly({ title: variants[vIdx], count: 5 });
+            const matched = ciniiList.find(c => isHighConfidenceFrontendMatch(book, c));
+            if (matched) {
+              mergeSource(matched, 'CiNii');
+              break;
+            }
+          }
+        }
+
+        // 空欄項目が1つでも埋まればスプレッドシートへ保存
+        const filledFields = [];
+        const nextPayload = Object.assign({}, book);
+        const fieldDefs = [
+          ['isbn', 'ISBN'],
+          ['title', 'タイトル'],
+          ['author', '著者'],
+          ['publisher', '出版社'],
+          ['year', '出版年']
+        ];
+        fieldDefs.forEach(([key, label]) => {
+          if (!String(book[key] || '').trim() && foundData[key]) {
+            nextPayload[key] = foundData[key];
+            filledFields.push(label);
+          }
+        });
+
+        state.enrichAttemptedIds.add(book.id);
+
+        if (filledFields.length > 0) {
+          try {
+            const saveRes = await ApiClient.updateBook(nextPayload);
+            if (saveRes && saveRes.success && saveRes.book) {
+              const idx = state.books.findIndex(b => b.id === book.id);
+              if (idx !== -1) state.books[idx] = saveRes.book;
+              totalUpdated += 1;
+              prependLog(
+                `<span style="color:#15803d;font-weight:700;">✓ 補完</span> 「${escapeHtml(saveRes.book.title)}」→ <strong>${escapeHtml(filledFields.join('・'))}</strong> [${escapeHtml(usedSources.join(' + '))}]`
+              );
+            } else {
+              prependLog(`<span style="color:#b91c1c;">× 保存失敗</span> 「${escapeHtml(book.title)}」: ${escapeHtml(saveRes?.message || 'エラー')}`);
+            }
+          } catch (saveErr) {
+            prependLog(`<span style="color:#b91c1c;">× 通信エラー</span> 「${escapeHtml(book.title)}」: ${escapeHtml(saveErr.message)}`);
+          }
+        } else {
+          prependLog(`<span style="color:#64748b;">− 補完なし</span> 「${escapeHtml(book.title || book.isbn)}」`);
+        }
+
+        await sleepMs(150);
+      }
+
+      if (!continuous) break;
+      // 15件ごとに短い休憩を挟んでAPI負荷を軽減
+      if (!state.enrichStopRequested) {
+        await sleepMs(400);
+      }
     }
 
-    // 補完で空欄が解消された行は次回リストから減るため、未解消件数分だけ次回の開始位置を進める
-    const unresolvedInBatch = Math.max((res.processed || 0) - (res.updated || 0), 0);
-    state.enrichNextIndex = res.remaining > 0 ? state.enrichNextIndex + unresolvedInBatch : 0;
+    const stopped = state.enrichStopRequested;
+    const remainingAfter = getEnrichTargetBooks(allowTitleAuthor).length;
+    progressBar.style.width = stopped ? progressBar.style.width : '100%';
+    progressText.textContent = stopped
+      ? `停止しました：${totalProcessed} 冊確認 ／ ${totalUpdated} 冊補完（未確認残り: ${remainingAfter} 冊）`
+      : `完了しました：${totalProcessed} 冊確認 ／ ${totalUpdated} 冊補完（未確認残り: ${remainingAfter} 冊）`;
 
-    const logBox = document.getElementById('enrichLogBox');
-    logBox.classList.remove('hidden');
-    const summaryHtml = `<div class="enrich-log-item"><strong>${escapeHtml(res.message)}</strong></div>`;
-    const itemsHtml = (res.details || []).map(d =>
-      `<div class="enrich-log-item">「${escapeHtml(d.title)}」(${escapeHtml(d.isbn)}) → ${escapeHtml(d.filledFields.join('・'))} を補完 [${escapeHtml(d.sources.join(' + '))}]</div>`
-    ).join('');
-    logBox.innerHTML = summaryHtml + itemsHtml + logBox.innerHTML;
-
-    // 補完結果を最新一覧に反映
-    await loadInitialData(false);
-    showToast(res.message, 'success');
+    prependLog(`<strong>${escapeHtml(progressText.textContent)}</strong>`);
+    refreshAllViews();
+    showToast(progressText.textContent, totalUpdated > 0 ? 'success' : 'info');
   } catch (err) {
-    showToast(err.message, 'error');
+    showToast(`補完中にエラーが発生しました: ${err.message}`, 'error');
   } finally {
-    setLoading(false);
+    state.enrichRunning = false;
+    state.enrichStopRequested = false;
+    stopBtn.classList.add('hidden');
+    allowChk.disabled = false;
+    renderSettingsInfo();
   }
 }
 

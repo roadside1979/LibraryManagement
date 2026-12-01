@@ -270,8 +270,16 @@
             </label>
           </div>
           <div class="booklog-actions">
-            <button type="button" id="runEnrichBatchBtn" class="btn btn-primary">不足情報を補完する（最大15件ずつ実行）</button>
-            <button type="button" id="showMissingBooksBtn" class="btn btn-secondary">不足項目のある書籍を一覧で確認（1冊ずつ候補選択）</button>
+            <button type="button" id="runEnrichAutoBtn" class="btn btn-primary">▶ 自動で連続補完する（15件ごと自動継続）</button>
+            <button type="button" id="stopEnrichBtn" class="btn btn-danger hidden">⏹ 停止</button>
+            <button type="button" id="runEnrichBatchBtn" class="btn btn-secondary">15件だけ実行</button>
+            <button type="button" id="showMissingBooksBtn" class="btn btn-ghost">不足書籍を一覧で確認</button>
+          </div>
+          <div id="enrichProgressWrap" class="progress-wrap hidden">
+            <div class="progress-track">
+              <div id="enrichProgressBar" class="progress-bar" style="width: 0%;"></div>
+            </div>
+            <div id="enrichProgressText" class="progress-text">準備中...</div>
           </div>
           <div id="enrichLogBox" class="enrich-log hidden"></div>
         </div>

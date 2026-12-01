@@ -267,3 +267,58 @@ export function buildBookExtractBookmarklet() {
   })();`;
   return 'javascript:' + code.replace(/\s+/g, ' ').trim();
 }
+
+/**
+ * ISBN-10 (9桁+チェック文字) を ISBN-13 (978...) に変換する
+ */
+export function convertIsbn10To13(rawIsbn) {
+  const clean = String(rawIsbn || '').replace(/[-\s]/g, '').toUpperCase().trim();
+  if (/^97[89]\d{10}$/.test(clean)) return clean;
+  if (!/^\d{9}[\dX]$/.test(clean)) return '';
+
+  const core = '978' + clean.slice(0, 9);
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    const digit = Number(core[i]);
+    sum += i % 2 === 0 ? digit : digit * 3;
+  }
+  const check = (10 - (sum % 10)) % 10;
+  return core + String(check);
+}
+
+/**
+ * openBD API で複数 ISBN（最大100件程度）を1回のリクエストで一括取得する（CORS許可・超高速）
+ * 戻り値: Map<isbn13, { title, author, publisher, year }>
+ */
+export async function fetchOpenBdBatchDirectly(isbnList) {
+  const resultMap = new Map();
+  const normalizedList = Array.from(
+    new Set(isbnList.map(i => convertIsbn10To13(i)).filter(Boolean))
+  );
+  if (normalizedList.length === 0) return resultMap;
+
+  try {
+    const url = `https://api.openbd.jp/v1/get?isbn=${encodeURIComponent(normalizedList.join(','))}`;
+    const res = await fetch(url);
+    if (!res.ok) return resultMap;
+
+    const data = await res.json();
+    if (!Array.isArray(data)) return resultMap;
+
+    data.forEach((entry, idx) => {
+      if (!entry || !entry.summary) return;
+      const s = entry.summary;
+      const key = convertIsbn10To13(s.isbn || normalizedList[idx]) || normalizedList[idx];
+      const title = String(s.title || '').trim();
+      const author = String(s.author || '').replace(/\s+/g, ' ').trim();
+      const publisher = String(s.publisher || '').trim();
+      const year = extractYear(s.pubdate || '');
+      if (title || author || publisher || year) {
+        resultMap.set(key, { isbn: key, title, author, publisher, year });
+      }
+    });
+  } catch (_) {
+    // ignore
+  }
+  return resultMap;
+}
