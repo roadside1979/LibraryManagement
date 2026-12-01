@@ -1,6 +1,7 @@
 import { ApiClient } from './api.js';
 import { BarcodeScanner } from './scanner.js';
 import { decodeCsvFile, parseCsvText, extractBooklogEntries, buildImportPlan } from './booklog.js';
+import { normalizeKanji } from './kanji.js';
 
 const PAGE_SIZE = 50;
 const BOOKLOG_CHUNK_SIZE = 100;
@@ -18,6 +19,7 @@ const state = {
     location: '',
     genre: '',
     status: '',
+    missingOnly: false,
     sort: 'updatedDesc'
   },
   pendingDuplicateBook: null,
@@ -89,6 +91,11 @@ function bindEvents() {
     state.filters.sort = e.target.value;
     renderBookList();
   });
+  document.getElementById('filterMissingOnly').addEventListener('change', (e) => {
+    state.filters.missingOnly = e.target.checked;
+    state.visibleCount = PAGE_SIZE;
+    renderBookList();
+  });
   document.getElementById('resetFilterBtn').addEventListener('click', resetFilters);
 
   // 表示切替（カード / テーブル）
@@ -134,6 +141,7 @@ function bindEvents() {
   });
 
   // 書誌候補選択モーダル
+  document.getElementById('candidateRetryForm').addEventListener('submit', handleCandidateRetrySubmit);
   document.getElementById('closeCandidateModalBtn').addEventListener('click', closeCandidateModal);
   document.getElementById('cancelCandidateBtn').addEventListener('click', closeCandidateModal);
   document.getElementById('candidateModalBackdrop').addEventListener('click', (e) => {
@@ -166,6 +174,14 @@ function bindEvents() {
     renderSettingsInfo();
   });
   document.getElementById('runEnrichBatchBtn').addEventListener('click', handleRunEnrichBatch);
+  document.getElementById('showMissingBooksBtn').addEventListener('click', () => {
+    resetFilters();
+    state.filters.missingOnly = true;
+    document.getElementById('filterMissingOnly').checked = true;
+    switchTab('list');
+    renderBookList();
+    showToast('不足情報のある書籍を表示しました。タップして「タイトル・著者から候補検索」で補完できます。');
+  });
   document.getElementById('booklogCsvFile').addEventListener('change', handleBooklogFileSelect);
   document.getElementById('booklogDefaultLocation').addEventListener('change', refreshBooklogPreview);
   document.getElementById('booklogDuplicatePolicy').addEventListener('change', refreshBooklogPreview);
@@ -412,6 +428,10 @@ function getFilteredBooks() {
     if (state.filters.status && (book.status || '') !== state.filters.status) {
       return false;
     }
+    if (state.filters.missingOnly) {
+      const hasMissing = !book.isbn || !book.title || !book.author || !book.publisher || !book.year;
+      if (!hasMissing) return false;
+    }
     if (tokens.length > 0) {
       const haystack = normalizeSearchText([
         book.title,
@@ -542,11 +562,12 @@ function updateViewToggleUI() {
 }
 
 function resetFilters() {
-  state.filters = { query: '', location: '', genre: '', status: '', sort: 'updatedDesc' };
+  state.filters = { query: '', location: '', genre: '', status: '', missingOnly: false, sort: 'updatedDesc' };
   document.getElementById('searchInput').value = '';
   document.getElementById('filterLocation').value = '';
   document.getElementById('filterGenre').value = '';
   document.getElementById('filterStatus').value = '';
+  document.getElementById('filterMissingOnly').checked = false;
   document.getElementById('sortSelect').value = 'updatedDesc';
   state.visibleCount = PAGE_SIZE;
   renderSummaryChips();
@@ -1333,22 +1354,39 @@ async function openCandidateSearch(mode) {
     return;
   }
 
-  setLoading(true, 'CiNii・NDL・Google Books・Open Library を横断検索中...');
+  state.candidateModalMode = mode;
+  document.getElementById('candidateRetryTitle').value = title;
+  document.getElementById('candidateRetryAuthor').value = author;
+  await executeCandidateSearch({ title, author, publisher });
+}
+
+async function handleCandidateRetrySubmit(e) {
+  e.preventDefault();
+  const title = document.getElementById('candidateRetryTitle').value.trim();
+  const author = document.getElementById('candidateRetryAuthor').value.trim();
+  if (!title && !author) {
+    showToast('検索するタイトルまたは著者を入力してください。', 'warning');
+    return;
+  }
+  await executeCandidateSearch({ title, author, publisher: '' });
+}
+
+async function executeCandidateSearch(query) {
+  setLoading(true, '異体字・あいまい検索で複数データベースを横断検索中...');
   try {
-    const res = await ApiClient.searchBooks({ title, author, publisher });
+    const res = await ApiClient.searchBooks(query);
     if (!res.success) {
       showToast(res.message || '候補検索に失敗しました。', 'error');
       return;
     }
 
-    if (!res.found || !Array.isArray(res.candidates) || res.candidates.length === 0) {
-      showToast('一致する書誌候補が見つかりませんでした。外部サイト確認ボタンもご活用ください。', 'warning');
-      return;
-    }
-
-    state.candidateModalMode = mode;
-    state.candidateResults = res.candidates;
-    renderCandidateModal(res.candidates, { title, author, publisher }, res.sources || []);
+    state.candidateResults = Array.isArray(res.candidates) ? res.candidates : [];
+    renderCandidateModal(
+      state.candidateResults,
+      query,
+      res.sources || [],
+      res.searchedVariants || []
+    );
     document.getElementById('candidateModalBackdrop').classList.remove('hidden');
   } catch (err) {
     showToast(err.message, 'error');
@@ -1357,24 +1395,34 @@ async function openCandidateSearch(mode) {
   }
 }
 
-function renderCandidateModal(candidates, query, sources) {
+function renderCandidateModal(candidates, query, sources, searchedVariants) {
   const queryParts = [];
   if (query.title) queryParts.push(`タイトル:「${query.title}」`);
   if (query.author) queryParts.push(`著者:「${query.author}」`);
   if (query.publisher) queryParts.push(`出版社:「${query.publisher}」`);
 
-  document.getElementById('candidateSearchSummary').textContent =
-    `${queryParts.join(' ／ ')} で ${candidates.length} 件の候補が見つかりました（参照元: ${sources.join(' + ')}）。正しい書籍を選択してください。`;
+  const variantNote = searchedVariants.length > 1
+    ? ` ／ 異体字変換でも検索: ${searchedVariants.join('・')}`
+    : '';
+
+  document.getElementById('candidateSearchSummary').textContent = candidates.length > 0
+    ? `${queryParts.join(' ／ ')} で ${candidates.length} 件の候補が見つかりました（参照元: ${sources.join(' + ')}${variantNote}）。該当する書籍を選択してください。`
+    : `${queryParts.join(' ／ ')} で候補が見つかりませんでした${variantNote}。上の検索欄で語句を短くして再検索するか、下の外部サイトボタンでご確認ください。`;
 
   const modeBox = document.getElementById('candidateApplyModeBox');
   const isEdit = state.candidateModalMode === 'edit';
-  modeBox.classList.toggle('hidden', !isEdit);
+  modeBox.classList.toggle('hidden', !isEdit || candidates.length === 0);
   if (isEdit) {
     const defaultRadio = modeBox.querySelector('input[value="fillEmpty"]');
     if (defaultRadio) defaultRadio.checked = true;
   }
 
   const listEl = document.getElementById('candidateList');
+  if (candidates.length === 0) {
+    listEl.innerHTML = '<div class="empty-state">該当する書誌候補がありませんでした。副題を削ったり、著者を空欄にして「再検索」をお試しください。</div>';
+    return;
+  }
+
   listEl.innerHTML = candidates.map((c, idx) => `
     <div class="candidate-item">
       <div class="candidate-info">
@@ -1389,7 +1437,7 @@ function renderCandidateModal(candidates, query, sources) {
           ${(c.sources || []).map(s => `<span class="badge badge-source">${escapeHtml(s)}</span>`).join('')}
         </div>
       </div>
-      <button type="button" class="btn btn-primary btn-sm" data-candidate-idx="${idx}">反映</button>
+      <button type="button" class="btn btn-primary btn-sm" data-candidate-idx="${idx}">この本を反映</button>
     </div>
   `).join('');
 
@@ -1447,10 +1495,19 @@ function closeCandidateModal() {
 }
 
 function openExternalBookSearch(site, mode) {
-  const prefix = mode === 'edit' ? 'edit' : 'add';
-  const isbn = document.getElementById(`${prefix}Isbn`).value.trim();
-  const title = document.getElementById(`${prefix}Title`).value.trim();
-  const author = document.getElementById(`${prefix}Author`).value.trim();
+  let isbn = '';
+  let title = '';
+  let author = '';
+
+  if (mode === 'candidate') {
+    title = document.getElementById('candidateRetryTitle').value.trim();
+    author = document.getElementById('candidateRetryAuthor').value.trim();
+  } else {
+    const prefix = mode === 'edit' ? 'edit' : 'add';
+    isbn = document.getElementById(`${prefix}Isbn`).value.trim();
+    title = document.getElementById(`${prefix}Title`).value.trim();
+    author = document.getElementById(`${prefix}Author`).value.trim();
+  }
 
   const query = isbn || [title, author].filter(Boolean).join(' ');
   if (!query) {
@@ -1483,7 +1540,7 @@ function ensureLocalMasters(genre, location) {
 }
 
 function normalizeSearchText(str) {
-  return String(str || '').normalize('NFKC').toLowerCase().trim();
+  return normalizeKanji(String(str || '').normalize('NFKC')).toLowerCase().trim();
 }
 
 function escapeHtml(str) {

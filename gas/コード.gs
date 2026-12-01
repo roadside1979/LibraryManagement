@@ -1026,7 +1026,8 @@ function fetchFromOpenLibrary_(isbn) {
 
 /**
  * タイトル・著者・出版社など（ISBNなし可）から複数公開書誌APIを横断検索し、
- * 候補リスト（最大12件・重複統合＆関連度順）を返す。
+ * 異体字（新旧字体・簡体字⇔繁体字）変換＆段階的あいまい緩和検索により
+ * 候補リスト（最大20件・重複統合＆関連度順）を返す。
  */
 function searchBooksByQuery_(rawTitle, rawAuthor, rawPublisher) {
   const title = String(rawTitle || '').trim();
@@ -1042,38 +1043,181 @@ function searchBooksByQuery_(rawTitle, rawAuthor, rawPublisher) {
   }
 
   const allCandidates = [];
-  const searchedSources = [];
+  const searchedSourcesSet = new Set();
+  const searchedQueries = [];
 
-  const providers = [
+  const titleVariants = buildTextVariants_(title);
+  const authorVariants = buildTextVariants_(author);
+  const shortTitle = stripSubtitle_(title);
+
+  const runSearchPass = (qTitle, qAuthor, qPublisher, providers) => {
+    const label = [qTitle, qAuthor, qPublisher].filter(Boolean).join(' / ');
+    if (label && searchedQueries.indexOf(label) === -1) {
+      searchedQueries.push(label);
+    }
+    providers.forEach(provider => {
+      const items = provider.fn(qTitle, qAuthor, qPublisher);
+      if (Array.isArray(items) && items.length > 0) {
+        searchedSourcesSet.add(provider.name);
+        items.forEach(item => {
+          if (item && item.title) {
+            allCandidates.push(Object.assign({}, item, { source: provider.name }));
+          }
+        });
+      }
+    });
+  };
+
+  const allProviders = [
     { name: 'CiNii', fn: searchCiNiiByQuery_ },
     { name: 'NDL', fn: searchNDLByQuery_ },
     { name: 'GoogleBooks', fn: searchGoogleBooksByQuery_ },
     { name: 'OpenLibrary', fn: searchOpenLibraryByQuery_ }
   ];
+  const primaryProviders = [
+    { name: 'CiNii', fn: searchCiNiiByQuery_ },
+    { name: 'NDL', fn: searchNDLByQuery_ },
+    { name: 'GoogleBooks', fn: searchGoogleBooksByQuery_ }
+  ];
 
-  providers.forEach(provider => {
-    const items = provider.fn(title, author, publisher);
-    if (Array.isArray(items) && items.length > 0) {
-      searchedSources.push(provider.name);
-      items.forEach(item => {
-        if (item && item.title) {
-          allCandidates.push(Object.assign({}, item, { source: provider.name }));
-        }
-      });
-    }
+  // Pass 1: 原文の指定条件で全ソース検索
+  runSearchPass(title, author, publisher, allProviders);
+
+  // Pass 2: 異体字（繁体/旧字体・日本新字体・簡体字）変換バリエーションで検索
+  const altTitleVariants = titleVariants.slice(1, 3);
+  const altAuthor = authorVariants.length > 1 ? authorVariants[1] : author;
+  altTitleVariants.forEach(altTitle => {
+    runSearchPass(altTitle, author, '', primaryProviders);
   });
+  if (altAuthor && altAuthor !== author && title) {
+    runSearchPass(titleVariants[1] || title, altAuthor, '', primaryProviders);
+  }
 
-  const merged = mergeBookCandidates_(allCandidates, title, author, publisher).slice(0, 12);
+  // Pass 3: 候補が少ない場合、条件を緩和してあいまい検索（著者・出版社を外してタイトルのみ／副題除去）
+  let merged = mergeBookCandidates_(allCandidates, title, author, publisher);
+  if (merged.length < 5 && title) {
+    if (author || publisher) {
+      runSearchPass(title, '', '', primaryProviders);
+      if (altTitleVariants.length > 0) {
+        runSearchPass(altTitleVariants[0], '', '', primaryProviders);
+      }
+    }
+    if (shortTitle && shortTitle !== title && shortTitle.length >= 2) {
+      runSearchPass(shortTitle, '', '', primaryProviders);
+      const shortVariants = buildTextVariants_(shortTitle);
+      if (shortVariants.length > 1) {
+        runSearchPass(shortVariants[1], '', '', primaryProviders);
+      }
+    }
+    merged = mergeBookCandidates_(allCandidates, title, author, publisher);
+  }
+
+  // Pass 4: それでも3件未満なら CiNii / Google Books で自由語(フリーワード)検索
+  if (merged.length < 3) {
+    const freeWordTargets = mergeUniqueLists_(
+      [shortTitle || title],
+      altTitleVariants.slice(0, 1)
+    ).filter(Boolean);
+    freeWordTargets.forEach(kw => {
+      const ciniiFree = searchCiNiiFreeKeyword_(kw);
+      if (ciniiFree.length > 0) {
+        searchedSourcesSet.add('CiNii');
+        ciniiFree.forEach(item => allCandidates.push(Object.assign({}, item, { source: 'CiNii' })));
+      }
+      const gbFree = searchGoogleBooksFreeKeyword_(kw);
+      if (gbFree.length > 0) {
+        searchedSourcesSet.add('GoogleBooks');
+        gbFree.forEach(item => allCandidates.push(Object.assign({}, item, { source: 'GoogleBooks' })));
+      }
+    });
+    merged = mergeBookCandidates_(allCandidates, title, author, publisher);
+  }
+
+  const finalCandidates = merged.slice(0, 20);
+  const searchedSources = Array.from(searchedSourcesSet);
 
   return {
     success: true,
-    found: merged.length > 0,
-    candidates: merged,
+    found: finalCandidates.length > 0,
+    candidates: finalCandidates,
     sources: searchedSources,
-    message: merged.length > 0
-      ? `${merged.length}件の候補が見つかりました（参照元: ${searchedSources.join(' + ')}）。`
-      : '条件に一致する書誌候補が見つかりませんでした。'
+    searchedVariants: titleVariants,
+    message: finalCandidates.length > 0
+      ? `${finalCandidates.length}件の候補が見つかりました（参照元: ${searchedSources.join(' + ')}）。`
+      : '条件に一致する書誌候補が見つかりませんでした。検索語を短くするか、外部サイトで確認してください。'
   };
+}
+
+/** CiNii Books 自由語(q)あいまい検索 */
+function searchCiNiiFreeKeyword_(keyword) {
+  const appId = PropertiesService.getScriptProperties().getProperty('CINII_APP_ID');
+  if (!appId || !keyword) return [];
+
+  try {
+    const url = 'https://ci.nii.ac.jp/books/opensearch/search?format=json&count=8&appid='
+      + encodeURIComponent(appId) + '&q=' + encodeURIComponent(keyword);
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) return [];
+
+    const data = JSON.parse(res.getContentText());
+    const graph = data['@graph'];
+    if (!Array.isArray(graph) || !graph[0] || !Array.isArray(graph[0].items)) return [];
+
+    return graph[0].items.map(item => {
+      const publisherRaw = item['dc:publisher'];
+      const pubStr = Array.isArray(publisherRaw) ? publisherRaw.join(', ') : String(publisherRaw || '').trim();
+      const authorRaw = item['dc:creator'];
+      const authStr = Array.isArray(authorRaw) ? authorRaw.join(', ') : String(authorRaw || '').trim();
+      return {
+        isbn: extractIsbnFromCiNiiItem_(item),
+        title: String(item.title || '').trim(),
+        author: cleanAuthorString_(authStr),
+        publisher: pubStr,
+        year: extractYear_(item['dc:date'] || item['prism:publicationDate'] || '')
+      };
+    });
+  } catch (err) {
+    Logger.log('CiNii free search error: ' + err.message);
+    return [];
+  }
+}
+
+/** Google Books 自由語(q)あいまい検索 */
+function searchGoogleBooksFreeKeyword_(keyword) {
+  if (!keyword) return [];
+  try {
+    const apiKey = PropertiesService.getScriptProperties().getProperty('GOOGLE_BOOKS_API_KEY');
+    let url = 'https://www.googleapis.com/books/v1/volumes?maxResults=8&q=' + encodeURIComponent(keyword);
+    if (apiKey) url += '&key=' + encodeURIComponent(apiKey);
+
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) return [];
+
+    const data = JSON.parse(res.getContentText());
+    if (!Array.isArray(data.items)) return [];
+
+    return data.items
+      .filter(item => item && item.volumeInfo)
+      .map(item => {
+        const info = item.volumeInfo;
+        let isbn = '';
+        if (Array.isArray(info.industryIdentifiers)) {
+          const isbn13 = info.industryIdentifiers.find(id => id.type === 'ISBN_13');
+          const isbn10 = info.industryIdentifiers.find(id => id.type === 'ISBN_10');
+          isbn = normalizeIsbn_((isbn13 && isbn13.identifier) || (isbn10 && isbn10.identifier) || '');
+        }
+        return {
+          isbn: isbn,
+          title: String(info.title || '').trim(),
+          author: Array.isArray(info.authors) ? info.authors.join(', ') : '',
+          publisher: String(info.publisher || '').trim(),
+          year: extractYear_(info.publishedDate || '')
+        };
+      });
+  } catch (err) {
+    Logger.log('GoogleBooks free search error: ' + err.message);
+    return [];
+  }
 }
 
 /** CiNii Books タイトル・著者・出版社検索（日本語・中国語・洋書の学術書に強い） */
@@ -1339,14 +1483,25 @@ function mergeBookCandidates_(candidates, queryTitle, queryAuthor, queryPublishe
     const cAuthor = normalizeForMatch_(c.author);
     const cPub = normalizeForMatch_(c.publisher);
 
-    if (qTitle) {
-      if (cTitle === qTitle) score += 50;
-      else if (cTitle.indexOf(qTitle) !== -1 || qTitle.indexOf(cTitle) !== -1) score += 30;
+    if (qTitle && cTitle) {
+      if (cTitle === qTitle) {
+        score += 60;
+      } else if (cTitle.indexOf(qTitle) !== -1 || qTitle.indexOf(cTitle) !== -1) {
+        score += 40;
+      } else {
+        // N-gram あいまい類似度（異体字・新旧字体・簡体字/繁体字吸収済み）
+        score += Math.round(calcBigramSimilarity_(qTitle, cTitle) * 38);
+      }
     }
     if (qAuthor && cAuthor) {
       const authorToken = qAuthor.split(/[\s,、・]+/)[0];
-      if (cAuthor.indexOf(qAuthor) !== -1) score += 30;
-      else if (authorToken && cAuthor.indexOf(authorToken) !== -1) score += 18;
+      if (cAuthor === qAuthor || cAuthor.indexOf(qAuthor) !== -1 || qAuthor.indexOf(cAuthor) !== -1) {
+        score += 32;
+      } else if (authorToken && authorToken.length >= 2 && cAuthor.indexOf(authorToken) !== -1) {
+        score += 20;
+      } else {
+        score += Math.round(calcBigramSimilarity_(qAuthor, cAuthor) * 18);
+      }
     }
     if (qPub && cPub && (cPub.indexOf(qPub) !== -1 || qPub.indexOf(cPub) !== -1)) {
       score += 15;
@@ -1370,11 +1525,148 @@ function mergeBookCandidates_(candidates, queryTitle, queryAuthor, queryPublishe
   }));
 }
 
+// ============================================================
+// 異体字（簡体字 ⇔ 繁体字 ⇔ 日本新旧字体）正規化 & あいまい一致
+// 形式: [繁体/旧字体, 日本新字体, 簡体字]（2文字の場合は [繁体/日本, 簡体] または [旧, 新]）
+// ============================================================
+
+const KANJI_VARIANT_GROUPS_ = [
+  // 書誌・出版・学術・歴史頻出
+  '紀纪', '記记', '書书', '學学', '國国', '歷歴历', '經経经', '濟済济', '辭辞', '論论',
+  '傳伝传', '匯汇', '彙汇', '廣広广', '東东', '漢汉', '華华', '發発发', '會会', '黨党',
+  '戰戦战', '圖図图', '館馆', '錄録录', '編编', '輯辑', '譯訳译', '選选', '叢丛', '雜雑杂',
+  '誌志', '報报', '閱閲阅', '讀読读', '寫写', '畫画', '繪絵绘', '詞词', '詩诗', '語语',
+  '說説说', '話话', '問问', '講讲', '評评', '註注', '箋笺', '補补', '續続续', '訂订',
+  '縮缩', '簡简', '總総总', '別别', '終终', '後后', '與与', '為為为', '無无', '從従从',
+  '對対对', '於于', '開开', '閉闭', '進进', '來来', '見见', '聞闻', '還还', '歸帰归',
+  '愛爱', '惡悪恶', '樂楽乐', '憂忧', '夢梦', '憶忆', '懷懐怀', '覺覚觉', '認认', '識识',
+  '習习', '養养', '護护', '醫医', '療疗', '藥药', '傷伤', '運运', '氣気气', '勢势',
+  '態态', '樣様样', '狀状', '況况', '徵征', '驗験验', '證証证', '據据', '實実实', '偽伪',
+  '虛虚', '滿満满', '豐豊丰', '貧贫', '窮穷', '貴贵', '賤贱', '榮栄荣', '勝胜', '敗败',
+  '興兴', '強强', '優优', '壞坏', '醜丑', '麗丽', '壯壮', '偉伟', '異异', '專専专',
+  '獨独', '單単单', '雙双', '兩両两', '幾几', '衆众', '齊斉齐', '亂乱', '純纯', '淨浄净',
+  '濁浊', '輝辉', '燦灿', '爛烂', '熱热', '涼凉', '凍冻', '霧雾', '雲云', '風风',
+  '電电', '煙烟', '塵尘', '陽阳', '陰阴', '歲歳岁', '時时', '間间', '鐘钟', '鍾钟',
+  // 政治・社会・制度・経済・地理
+  '紳绅', '農农', '將将', '帥帅', '俠侠', '盜盗', '賊贼', '幫帮', '團团', '聯联',
+  '統统', '順顺', '驅駆驱', '遷迁', '隱隠隐', '顯顕显', '現现', '漲涨', '減减', '計计',
+  '測测', '稱称', '審审', '檢検检', '試试', '舉挙举', '薦荐', '賞赏', '罰罚', '獎奨奖',
+  '懲惩', '貶贬', '贊賛赞', '罵骂', '責责', '訴诉', '訟讼', '獄狱', '殺杀', '斬斩',
+  '誅诛', '滅灭', '毀毁', '燒焼烧', '搶抢', '奪夺', '佔占', '備备', '禦御', '鬥闘斗',
+  '負负', '潰溃', '權権权', '稅税', '賦赋', '幣币', '價価价', '貿贸', '輸输', '賣売卖',
+  '買买', '廠厂', '礦鉱矿', '鐵鉄铁', '鋼钢', '車车', '飛飞', '機机', '網网', '絡络',
+  '訊讯', '體体', '結结', '構构', '組组', '織织', '階阶', '級级', '層层', '類类',
+  '種种', '屬属', '號号', '譜谱', '親亲', '喪丧', '禮礼', '釋釈释', '廟庙', '觀観观',
+  '樓楼', '閣阁', '齋斎斋', '園园', '橋桥', '門门', '縣県县', '鄉郷乡', '鎮镇', '廳庁厅',
+  '衛卫', '軍军', '師师', '隊队', '長长', '員员', '義义', '調调', '數数', '資资',
+  '檔档', '獻献', '遺遗', '產产', '舊旧', '當当', '亞亜亚', '歐欧', '陸陆', '島岛',
+  '峽峡', '嶺岭', '澤沢泽', '灘滩', '灣湾', '動动', '變変变', '爭争', '條条', '約约',
+  '協协', '議议', '憲宪', '歲岁', '節节', '慶庆', '戲戯戏', '劇剧', '視视', '聽聴听',
+  '聲声', '響响', '顏颜', '紅红', '藍蓝', '綠緑绿', '黃黄', '黑黒', '銀银', '銅铜',
+  '錫锡', '鉛铅', '寶宝', '磚砖', '紙纸', '筆笔', '硯砚', '點点', '斷断', '關関关',
+  '區区', '臺台', '陝陕', '魯鲁', '閩闽', '遼辽', '寧宁', '蘇苏', '滬沪', '晉晋',
+  '邊辺边', '萬万', '鐵鉄铁', '處処处', '據据', '參参', '與与', '條条', '傳传',
+  // 頻出人名・姓氏
+  '龔龚', '陳陈', '張张', '劉刘', '趙赵', '孫孙', '楊杨', '馬马', '羅罗', '鄭郑',
+  '謝谢', '鄧邓', '葉叶', '蔣蒋', '嚴厳严', '顧顾', '賴赖', '錢钱', '湯汤', '馮冯',
+  '許许', '韓韩', '蕭萧', '盧卢', '韋韦', '閻阎', '鄒邹', '譚谭', '鍾钟', '龐庞',
+  '齊齐', '喬乔', '藍蓝', '華华', '費费', '賀贺', '龔龚', '顧顾', '顏颜', '饒饶',
+  // 日本新旧字体で頻出
+  '學学', '國国', '會会', '鐵鉄', '舊旧', '點点', '戰戦', '體体', '實実', '權権',
+  '價価', '檢検', '驗験', '聲声', '寶宝', '變変', '關関', '邊辺', '讀読', '賣売',
+  '廣広', '應応', '當当', '黨党', '獨独', '區区', '圖図', '團団', '圍囲', '圓円',
+  '壓圧', '增増', '壞壊', '壘塁', '壯壮', '壽寿', '學学', '對対', '專専', '屆届',
+  '屬属', '嶽岳', '峽峡', '巖岩', '巢巣', '帶帯', '歸帰', '廣広', '廳庁', '廢廃',
+  '彌弥', '彈弾', '徑径', '從従', '德徳', '徵徴', '應応', '懷懐', '戰戦', '戲戯',
+  '拂払', '拔抜', '拜拝', '據据', '擴拡', '攝摂', '數数', '斷断', '晝昼', '曉暁',
+  '曆暦', '會会', '條条', '來来', '榮栄', '樂楽', '樣様', '權権', '歐欧', '殘残',
+  '氣気', '澤沢', '淺浅', '滿満', '濟済', '濱浜', '瀧滝', '灣湾', '燒焼', '營営',
+  '爭争', '爲為', '獨独', '獸獣', '獻献', '畫画', '當当', '疊畳', '發発', '盡尽',
+  '眞真', '碎砕', '禮礼', '社社', '禪禅', '稱称', '稻稲', '穗穂', '穩穏', '粹粋',
+  '絲糸', '經経', '繪絵', '繼継', '續続', '總総', '綠緑', '緒緒', '縣県', '縱縦',
+  '纖繊', '罐缶', '聽聴', '肅粛', '腦脳', '臟臓', '臺台', '與与', '舉挙', '舊旧',
+  '舍舎', '舖舗', '萬万', '藏蔵', '藝芸', '藥薬', '處処', '號号', '蟲虫', '螢蛍',
+  '蠻蛮', '衛衛', '裝装', '覺覚', '覽覧', '觀観', '觸触', '譯訳', '證証', '讀読',
+  '變変', '讓譲', '豐豊', '豫予', '貳弐', '賣売', '贊賛', '賴頼', '轉転', '輕軽',
+  '辭辞', '辨弁', '瓣弁', '辯弁', '邊辺', '遲遅', '遙遥', '遞逓', '釀醸', '釋釈',
+  '野野', '鐵鉄', '鑛鉱', '鑄鋳', '鑑鑑', '鎭鎮', '錢銭', '錄録', '關関', '險険',
+  '隱隠', '雜雑', '雙双', '雛雛', '離離', '難難', '靈霊', '靜静', '響響', '顯顕',
+  '類類', '飜翻', '餘余', '館館', '驛駅', '驅駆', '驗験', '騷騒', '體体', '髓髄',
+  '髮髪', '鬪闘', '點点', '黨党', '齊斉', '齋斎', '齒歯', '齡齢', '龍竜', '龜亀'
+];
+
+let KANJI_MAPS_CACHE_ = null;
+
+function getKanjiMaps_() {
+  if (KANJI_MAPS_CACHE_) return KANJI_MAPS_CACHE_;
+  const toCanonical = {};
+  const toTraditional = {};
+  const toSimplified = {};
+
+  KANJI_VARIANT_GROUPS_.forEach(group => {
+    const chars = Array.from(group);
+    if (chars.length < 2) return;
+    const trad = chars[0];
+    const simp = chars[chars.length - 1];
+    chars.forEach(ch => {
+      if (!toCanonical[ch]) toCanonical[ch] = trad;
+      if (!toTraditional[ch]) toTraditional[ch] = trad;
+      if (!toSimplified[ch]) toSimplified[ch] = simp;
+    });
+  });
+
+  KANJI_MAPS_CACHE_ = { toCanonical, toTraditional, toSimplified };
+  return KANJI_MAPS_CACHE_;
+}
+
+function convertWithMap_(text, map) {
+  return Array.from(String(text || '')).map(ch => map[ch] || ch).join('');
+}
+
+function toCanonicalKanji_(text) {
+  return convertWithMap_(text, getKanjiMaps_().toCanonical);
+}
+
+/**
+ * 入力語から [原文, 繁体/旧字体版, 簡体字版] の重複なしバリエーションを生成
+ */
+function buildTextVariants_(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return [];
+  const maps = getKanjiMaps_();
+  const trad = convertWithMap_(clean, maps.toTraditional);
+  const simp = convertWithMap_(clean, maps.toSimplified);
+  return mergeUniqueLists_([clean], [trad, simp]);
+}
+
+function stripSubtitle_(title) {
+  const clean = String(title || '').trim();
+  if (!clean) return '';
+  return clean.split(/[:：―—\-－(（\[［\/／]/)[0].trim();
+}
+
 function normalizeForMatch_(str) {
-  return String(str || '')
+  const canonical = toCanonicalKanji_(String(str || ''));
+  return canonical
     .toLowerCase()
-    .replace(/[\s\u3000:：・\-―—.,、。()（）「」『』《》\[\]]+/g, '')
+    .replace(/[\s\u3000:：・\-―—.,、。()（）「」『』《》\[\]\/／]+/g, '')
     .trim();
+}
+
+function calcBigramSimilarity_(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) {
+    return a.indexOf(b) !== -1 || b.indexOf(a) !== -1 ? 0.6 : 0;
+  }
+  const bigramsA = new Set();
+  for (let i = 0; i < a.length - 1; i++) bigramsA.add(a.slice(i, i + 2));
+  const bigramsB = new Set();
+  for (let i = 0; i < b.length - 1; i++) bigramsB.add(b.slice(i, i + 2));
+
+  let intersection = 0;
+  bigramsA.forEach(bg => { if (bigramsB.has(bg)) intersection += 1; });
+  return (2 * intersection) / (bigramsA.size + bigramsB.size);
 }
 
 function isHighConfidenceMatch_(rowTitle, rowAuthor, candidate) {
@@ -1383,17 +1675,21 @@ function isHighConfidenceMatch_(rowTitle, rowAuthor, candidate) {
   const cTitle = normalizeForMatch_(candidate.title);
   if (!rTitle || !cTitle) return false;
 
+  const titleSim = calcBigramSimilarity_(rTitle, cTitle);
   const titleMatched = (rTitle === cTitle) ||
-    (rTitle.length >= 4 && (cTitle.indexOf(rTitle) !== -1 || rTitle.indexOf(cTitle) !== -1));
+    (rTitle.length >= 4 && (cTitle.indexOf(rTitle) !== -1 || rTitle.indexOf(cTitle) !== -1)) ||
+    titleSim >= 0.72;
   if (!titleMatched) return false;
 
   const rAuthor = normalizeForMatch_(rowAuthor);
   const cAuthor = normalizeForMatch_(candidate.author);
   if (!rAuthor || !cAuthor) return false;
 
-  // 著者の先頭2文字以上（漢字の姓など）が一致していることを条件とする
+  // 著者の先頭2文字以上（漢字の姓・フルネーム等、異体字吸収済み）が一致していることを条件とする
   const authorPrefix = rAuthor.slice(0, Math.min(rAuthor.length, 2));
-  return cAuthor.indexOf(rAuthor) !== -1 || rAuthor.indexOf(cAuthor) !== -1 || (authorPrefix.length >= 2 && cAuthor.indexOf(authorPrefix) !== -1);
+  return cAuthor.indexOf(rAuthor) !== -1 ||
+    rAuthor.indexOf(cAuthor) !== -1 ||
+    (authorPrefix.length >= 2 && cAuthor.indexOf(authorPrefix) !== -1);
 }
 
 /**

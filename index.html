@@ -75,7 +75,13 @@
             </select>
           </div>
           <div class="list-toolbar">
-            <span id="resultCount" class="result-count">読み込み中...</span>
+            <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+              <span id="resultCount" class="result-count">読み込み中...</span>
+              <label class="checkbox-row" style="font-size:0.84rem;">
+                <input type="checkbox" id="filterMissingOnly">
+                <span>不足情報ありのみ</span>
+              </label>
+            </div>
             <div style="display:flex; gap:8px; align-items:center;">
               <button type="button" id="resetFilterBtn" class="btn btn-ghost btn-sm">条件クリア</button>
               <div class="view-toggle" role="group" aria-label="表示切替">
@@ -249,7 +255,10 @@
               <span>ISBN が空欄でも「タイトル＋著者」の両方がある書籍を対象に含める（高精度一致のみ自動補完）</span>
             </label>
           </div>
-          <button type="button" id="runEnrichBatchBtn" class="btn btn-primary">不足情報を補完する（最大15件ずつ実行）</button>
+          <div class="booklog-actions">
+            <button type="button" id="runEnrichBatchBtn" class="btn btn-primary">不足情報を補完する（最大15件ずつ実行）</button>
+            <button type="button" id="showMissingBooksBtn" class="btn btn-secondary">不足項目のある書籍を一覧で確認（1冊ずつ候補選択）</button>
+          </div>
           <div id="enrichLogBox" class="enrich-log hidden"></div>
         </div>
 
@@ -481,13 +490,20 @@
     </div>
   </div>
 
-  <!-- 書誌候補選択モーダル（タイトル・著者検索用） -->
+  <!-- 書誌候補選択モーダル（タイトル・著者あいまい検索用） -->
   <div id="candidateModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="candidateModalTitle">
     <div class="modal modal-lg">
       <div class="modal-header">
         <h2 id="candidateModalTitle">書誌情報の候補を選択</h2>
         <button type="button" id="closeCandidateModalBtn" class="btn btn-ghost btn-sm" aria-label="閉じる">✕</button>
       </div>
+
+      <form id="candidateRetryForm" class="candidate-retry-form">
+        <input type="text" id="candidateRetryTitle" class="input" placeholder="タイトル（一部・あいまい語でも可）">
+        <input type="text" id="candidateRetryAuthor" class="input" placeholder="著者（空欄でも可）">
+        <button type="submit" class="btn btn-primary btn-sm">再検索</button>
+      </form>
+
       <p id="candidateSearchSummary" class="panel-desc"></p>
       <div id="candidateApplyModeBox" class="candidate-mode-box hidden">
         <label class="checkbox-row">
@@ -501,6 +517,12 @@
       </div>
       <div id="candidateList" class="candidate-list"></div>
       <div class="modal-footer">
+        <div class="external-search-links">
+          <span class="external-search-label">外部で探す:</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-ext-site="douban" data-ext-mode="candidate">豆瓣読書</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-ext-site="cinii" data-ext-mode="candidate">CiNii</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-ext-site="worldcat" data-ext-mode="candidate">WorldCat</button>
+        </div>
         <div class="modal-footer-right">
           <button type="button" id="cancelCandidateBtn" class="btn btn-secondary">閉じる</button>
         </div>

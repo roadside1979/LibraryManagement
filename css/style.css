@@ -1052,3 +1052,16 @@ html, body {
   font-size: 0.82rem;
   color: var(--text-muted);
 }
+
+.candidate-retry-form {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+@media (min-width: 640px) {
+  .candidate-retry-form {
+    grid-template-columns: 1.5fr 1fr auto;
+  }
+}
