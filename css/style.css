@@ -1105,3 +1105,72 @@ html, body {
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/* =========================================
+   Inline Select Controls (List / Card View)
+   ========================================= */
+.inline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.inline-select {
+  appearance: auto;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  padding: 4px 8px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  max-width: 150px;
+  outline: none;
+  transition: opacity 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+
+.inline-select:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.18);
+}
+
+.inline-select.is-saving {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.inline-select-location {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-color: #bfdbfe;
+}
+
+.inline-select-location-unset {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-color: #fde68a;
+}
+
+.inline-select-genre {
+  background: var(--purple-soft);
+  color: var(--purple);
+  border-color: #ddd6fe;
+}
+
+.inline-select-genre-empty {
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  border-color: var(--border-strong);
+}
+
+.inline-select-status-in {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: #bbf7d0;
+}
+
+.inline-select-status-out {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: #fecaca;
+}

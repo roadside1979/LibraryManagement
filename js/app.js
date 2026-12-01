@@ -530,16 +530,12 @@ function renderBookList() {
     tableWrap.classList.add('hidden');
     cardWrap.classList.remove('hidden');
     cardWrap.innerHTML = visible.map(renderBookCardHtml).join('');
-    cardWrap.querySelectorAll('[data-book-id]').forEach(el => {
-      el.addEventListener('click', () => openEditModal(el.dataset.bookId));
-    });
+    bindBookListInteractions(cardWrap);
   } else {
     cardWrap.classList.add('hidden');
     tableWrap.classList.remove('hidden');
     document.getElementById('bookTableBody').innerHTML = visible.map(renderBookRowHtml).join('');
-    tableWrap.querySelectorAll('[data-book-id]').forEach(el => {
-      el.addEventListener('click', () => openEditModal(el.dataset.bookId));
-    });
+    bindBookListInteractions(tableWrap);
   }
 
   if (filtered.length > state.visibleCount) {
@@ -551,9 +547,131 @@ function renderBookList() {
   }
 }
 
+function bindBookListInteractions(container) {
+  container.querySelectorAll('[data-book-id]').forEach(el => {
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('select, option, button, a, input')) return;
+      openEditModal(el.dataset.bookId);
+    });
+  });
+
+  container.querySelectorAll('.inline-select').forEach(sel => {
+    sel.addEventListener('click', (e) => e.stopPropagation());
+    sel.addEventListener('mousedown', (e) => e.stopPropagation());
+    sel.addEventListener('change', handleInlineBookFieldChange);
+  });
+}
+
+function getInlineSelectClass(field, value) {
+  if (field === 'location') {
+    return (!value || value === '未設定') ? 'inline-select-location-unset' : 'inline-select-location';
+  }
+  if (field === 'genre') {
+    return value ? 'inline-select-genre' : 'inline-select-genre-empty';
+  }
+  return value === '貸出中' ? 'inline-select-status-out' : 'inline-select-status-in';
+}
+
+function buildInlineSelectHtml(book, field) {
+  let items = [];
+  let emptyLabel = null;
+  let currentValue = '';
+  let ariaLabel = '';
+
+  if (field === 'location') {
+    items = state.locations;
+    currentValue = book.location || '未設定';
+    ariaLabel = '所蔵場所を変更';
+  } else if (field === 'genre') {
+    items = state.genres;
+    emptyLabel = '（未選択）';
+    currentValue = book.genre || '';
+    ariaLabel = '書籍の種類を変更';
+  } else {
+    items = ['在庫', '貸出中'];
+    currentValue = book.status || '在庫';
+    ariaLabel = '状態を変更';
+  }
+
+  const options = [];
+  if (emptyLabel !== null) {
+    options.push(`<option value=""${currentValue === '' ? ' selected' : ''}>${escapeHtml(emptyLabel)}</option>`);
+  }
+  items.forEach(item => {
+    options.push(`<option value="${escapeHtml(item)}"${item === currentValue ? ' selected' : ''}>${escapeHtml(item)}</option>`);
+  });
+  if (currentValue && items.indexOf(currentValue) === -1) {
+    options.push(`<option value="${escapeHtml(currentValue)}" selected>${escapeHtml(currentValue)}</option>`);
+  }
+
+  const colorClass = getInlineSelectClass(field, currentValue);
+  return `<select class="inline-select ${colorClass}" data-inline-book-id="${escapeHtml(book.id)}" data-inline-field="${field}" aria-label="${ariaLabel}">${options.join('')}</select>`;
+}
+
+async function handleInlineBookFieldChange(e) {
+  e.stopPropagation();
+  const selectEl = e.target;
+  const bookId = selectEl.dataset.inlineBookId;
+  const field = selectEl.dataset.inlineField;
+  const newValue = selectEl.value;
+
+  if (!bookId) {
+    showToast('IDが未設定の書籍は更新できません。GASエディタで setupDatabase を実行してください。', 'warning');
+    return;
+  }
+
+  const book = state.books.find(b => b.id === bookId);
+  if (!book) return;
+
+  const prevValue = book[field] || (field === 'location' ? '未設定' : (field === 'status' ? '在庫' : ''));
+  if (prevValue === newValue) return;
+
+  // 楽観的更新（同じ本で所蔵場所と書籍の種類を連続変更しても互いに上書きしない）
+  book[field] = newValue;
+  selectEl.className = `inline-select ${getInlineSelectClass(field, newValue)} is-saving`;
+  selectEl.disabled = true;
+
+  const fieldLabel = field === 'location' ? '所蔵場所' : (field === 'genre' ? '書籍の種類' : '状態');
+  const payload = {
+    id: book.id,
+    isbn: book.isbn || '',
+    title: book.title || '',
+    author: book.author || '',
+    publisher: book.publisher || '',
+    year: book.year || '',
+    genre: book.genre || '',
+    location: book.location || '未設定',
+    status: book.status || '在庫'
+  };
+
+  try {
+    const res = await ApiClient.updateBook(payload);
+    if (!res || !res.success || !res.book) {
+      throw new Error((res && res.message) || '更新に失敗しました。');
+    }
+
+    const idx = state.books.findIndex(b => b.id === bookId);
+    if (idx !== -1) {
+      // 別のドロップダウンで進行中の変更を壊さないよう updatedAt と今回変更項目を反映
+      state.books[idx].updatedAt = res.book.updatedAt;
+      state.books[idx][field] = res.book[field];
+    }
+
+    renderSummaryChips();
+    renderMasterLists();
+    showToast(`「${book.title}」の${fieldLabel}を「${newValue || '未選択'}」に更新しました。`, 'success');
+  } catch (err) {
+    // 失敗時は元の値にロールバック
+    book[field] = prevValue;
+    selectEl.value = prevValue;
+    showToast(`${fieldLabel}の更新に失敗しました: ${err.message}`, 'error');
+  } finally {
+    selectEl.disabled = false;
+    selectEl.className = `inline-select ${getInlineSelectClass(field, book[field] || '')}`;
+  }
+}
+
 function renderBookCardHtml(book) {
-  const locClass = (!book.location || book.location === '未設定') ? 'badge-location-unset' : 'badge-location';
-  const statusClass = book.status === '貸出中' ? 'badge-status-out' : 'badge-status-in';
   const metaParts = [];
   if (book.author) metaParts.push(`著者: ${escapeHtml(book.author)}`);
   if (book.publisher) metaParts.push(`出版社: ${escapeHtml(book.publisher)}`);
@@ -567,26 +685,24 @@ function renderBookCardHtml(book) {
         <span class="book-id">${escapeHtml(book.id || '')}</span>
       </div>
       <div class="book-meta">${metaParts.map(p => `<span>${p}</span>`).join('')}</div>
-      <div class="badges">
-        <span class="badge ${locClass}">${escapeHtml(book.location || '未設定')}</span>
-        ${book.genre ? `<span class="badge badge-genre">${escapeHtml(book.genre)}</span>` : ''}
-        <span class="badge ${statusClass}">${escapeHtml(book.status || '在庫')}</span>
+      <div class="inline-controls">
+        ${buildInlineSelectHtml(book, 'location')}
+        ${buildInlineSelectHtml(book, 'genre')}
+        ${buildInlineSelectHtml(book, 'status')}
       </div>
     </article>
   `;
 }
 
 function renderBookRowHtml(book) {
-  const locClass = (!book.location || book.location === '未設定') ? 'badge-location-unset' : 'badge-location';
-  const statusClass = book.status === '貸出中' ? 'badge-status-out' : 'badge-status-in';
   return `
     <tr data-book-id="${escapeHtml(book.id)}">
       <td><strong>${escapeHtml(book.title || '（無題）')}</strong><br><span class="book-id">${escapeHtml(book.isbn || book.id || '')}</span></td>
       <td>${escapeHtml(book.author || '')}</td>
       <td>${escapeHtml(book.publisher || '')}${book.year ? `<br><span class="book-id">${escapeHtml(book.year)}年</span>` : ''}</td>
-      <td><span class="badge ${locClass}">${escapeHtml(book.location || '未設定')}</span></td>
-      <td>${book.genre ? `<span class="badge badge-genre">${escapeHtml(book.genre)}</span>` : '<span class="book-id">-</span>'}</td>
-      <td><span class="badge ${statusClass}">${escapeHtml(book.status || '在庫')}</span></td>
+      <td>${buildInlineSelectHtml(book, 'location')}</td>
+      <td>${buildInlineSelectHtml(book, 'genre')}</td>
+      <td>${buildInlineSelectHtml(book, 'status')}</td>
     </tr>
   `;
 }
