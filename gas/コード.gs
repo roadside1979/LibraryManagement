@@ -228,8 +228,11 @@ function handleRequest_(e) {
       case 'lookupBook':
         return jsonResponse_(lookupBookByIsbn_(params.isbn, params.fetchAll === 'true'));
 
+      case 'searchBooks':
+        return jsonResponse_(searchBooksByQuery_(params.title, params.author, params.publisher));
+
       case 'enrichBooks':
-        return jsonResponse_(enrichMissingBooks_(params.limit, params.startIndex));
+        return jsonResponse_(enrichMissingBooks_(params.limit, params.startIndex, params.allowTitleAuthor === 'true'));
 
       default:
         return jsonResponse_({
@@ -1022,12 +1025,385 @@ function fetchFromOpenLibrary_(isbn) {
 }
 
 /**
- * 既存データのうち、ISBN があり「タイトル・著者・出版社・出版年」のいずれかが空欄の行を
- * 最大 limit 件ずつ複数書誌APIから安全に補完する（既入力の値は上書きしない）。
+ * タイトル・著者・出版社など（ISBNなし可）から複数公開書誌APIを横断検索し、
+ * 候補リスト（最大12件・重複統合＆関連度順）を返す。
  */
-function enrichMissingBooks_(rawLimit, rawStartIndex) {
+function searchBooksByQuery_(rawTitle, rawAuthor, rawPublisher) {
+  const title = String(rawTitle || '').trim();
+  const author = String(rawAuthor || '').trim();
+  const publisher = String(rawPublisher || '').trim();
+
+  if (!title && !author && !publisher) {
+    return {
+      success: false,
+      code: 'VALIDATION_ERROR',
+      message: '検索するにはタイトル・著者・出版社のいずれかを入力してください。'
+    };
+  }
+
+  const allCandidates = [];
+  const searchedSources = [];
+
+  const providers = [
+    { name: 'CiNii', fn: searchCiNiiByQuery_ },
+    { name: 'NDL', fn: searchNDLByQuery_ },
+    { name: 'GoogleBooks', fn: searchGoogleBooksByQuery_ },
+    { name: 'OpenLibrary', fn: searchOpenLibraryByQuery_ }
+  ];
+
+  providers.forEach(provider => {
+    const items = provider.fn(title, author, publisher);
+    if (Array.isArray(items) && items.length > 0) {
+      searchedSources.push(provider.name);
+      items.forEach(item => {
+        if (item && item.title) {
+          allCandidates.push(Object.assign({}, item, { source: provider.name }));
+        }
+      });
+    }
+  });
+
+  const merged = mergeBookCandidates_(allCandidates, title, author, publisher).slice(0, 12);
+
+  return {
+    success: true,
+    found: merged.length > 0,
+    candidates: merged,
+    sources: searchedSources,
+    message: merged.length > 0
+      ? `${merged.length}件の候補が見つかりました（参照元: ${searchedSources.join(' + ')}）。`
+      : '条件に一致する書誌候補が見つかりませんでした。'
+  };
+}
+
+/** CiNii Books タイトル・著者・出版社検索（日本語・中国語・洋書の学術書に強い） */
+function searchCiNiiByQuery_(title, author, publisher) {
+  const appId = PropertiesService.getScriptProperties().getProperty('CINII_APP_ID');
+  if (!appId) return [];
+
+  try {
+    const queryParts = ['format=json', 'count=5', 'appid=' + encodeURIComponent(appId)];
+    if (title) queryParts.push('title=' + encodeURIComponent(title));
+    if (author) queryParts.push('author=' + encodeURIComponent(author));
+    if (publisher) queryParts.push('publisher=' + encodeURIComponent(publisher));
+
+    const url = 'https://ci.nii.ac.jp/books/opensearch/search?' + queryParts.join('&');
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) return [];
+
+    const data = JSON.parse(res.getContentText());
+    const graph = data['@graph'];
+    if (!Array.isArray(graph) || !graph[0] || !Array.isArray(graph[0].items)) return [];
+
+    return graph[0].items.map(item => {
+      const publisherRaw = item['dc:publisher'];
+      const pubStr = Array.isArray(publisherRaw) ? publisherRaw.join(', ') : String(publisherRaw || '').trim();
+      const authorRaw = item['dc:creator'];
+      const authStr = Array.isArray(authorRaw) ? authorRaw.join(', ') : String(authorRaw || '').trim();
+      const isbn = extractIsbnFromCiNiiItem_(item);
+
+      return {
+        isbn: isbn,
+        title: String(item.title || '').trim(),
+        author: cleanAuthorString_(authStr),
+        publisher: pubStr,
+        year: extractYear_(item['dc:date'] || item['prism:publicationDate'] || '')
+      };
+    });
+  } catch (err) {
+    Logger.log('CiNii query search error: ' + err.message);
+    return [];
+  }
+}
+
+function extractIsbnFromCiNiiItem_(item) {
+  const candidates = [];
+  const hasPart = item['dcterms:hasPart'];
+  if (Array.isArray(hasPart)) {
+    hasPart.forEach(part => {
+      const id = part && (part['@id'] || part);
+      if (id) candidates.push(String(id));
+    });
+  }
+  const dcId = item['dc:identifier'];
+  if (Array.isArray(dcId)) {
+    dcId.forEach(v => candidates.push(String(v)));
+  } else if (dcId) {
+    candidates.push(String(dcId));
+  }
+
+  for (let i = 0; i < candidates.length; i++) {
+    const match = /urn:isbn:([0-9Xx-]+)/i.exec(candidates[i]);
+    if (match) return normalizeIsbn_(match[1]);
+  }
+  return '';
+}
+
+/** 国立国会図書館サーチ (NDL) タイトル・著者・出版社検索 */
+function searchNDLByQuery_(title, author, publisher) {
+  try {
+    const queryParts = ['cnt=5'];
+    if (title) queryParts.push('title=' + encodeURIComponent(title));
+    if (author) queryParts.push('creator=' + encodeURIComponent(author));
+    if (publisher) queryParts.push('publisher=' + encodeURIComponent(publisher));
+
+    const url = 'https://ndlsearch.ndl.go.jp/api/opensearch?' + queryParts.join('&');
+    const options = {
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'LibraryManagementSystem/2.0' }
+    };
+    let res = UrlFetchApp.fetch(url, options);
+    if (res.getResponseCode() === 429) {
+      Utilities.sleep(600);
+      res = UrlFetchApp.fetch(url, options);
+    }
+    if (res.getResponseCode() !== 200) return [];
+
+    const doc = XmlService.parse(res.getContentText());
+    const channel = doc.getRootElement().getChild('channel');
+    if (!channel) return [];
+
+    const items = channel.getChildren('item');
+    if (!items || items.length === 0) return [];
+
+    const dcNs = XmlService.getNamespace('dc', 'http://purl.org/dc/elements/1.1/');
+    const dctermsNs = XmlService.getNamespace('dcterms', 'http://purl.org/dc/terms/');
+    const xsiNs = XmlService.getNamespace('xsi', 'http://www.w3.org/2001/XMLSchema-instance');
+
+    return items.map(item => {
+      const t = getXmlText_(item, 'title') || getXmlText_(item, 'title', dcNs);
+      const creators = item.getChildren('creator', dcNs).map(el => el.getText().trim()).filter(Boolean);
+      const auth = creators.length > 0 ? creators.join(', ') : getXmlText_(item, 'author');
+      const pub = getXmlText_(item, 'publisher', dcNs);
+      const issued = getXmlText_(item, 'issued', dctermsNs) || getXmlText_(item, 'date', dcNs) || getXmlText_(item, 'pubDate');
+
+      let isbn = '';
+      const identifiers = item.getChildren('identifier', dcNs);
+      for (let i = 0; i < identifiers.length; i++) {
+        const typeAttr = identifiers[i].getAttribute('type', xsiNs);
+        if (typeAttr && /ISBN/i.test(typeAttr.getValue())) {
+          const norm = normalizeIsbn_(identifiers[i].getText());
+          if (/^(97[89]\d{10}|\d{9}[\dX])$/.test(norm)) {
+            isbn = norm;
+            if (norm.length === 13) break;
+          }
+        }
+      }
+
+      return {
+        isbn: isbn,
+        title: t,
+        author: cleanAuthorString_(auth),
+        publisher: pub,
+        year: extractYear_(issued)
+      };
+    });
+  } catch (err) {
+    Logger.log('NDL query search error: ' + err.message);
+    return [];
+  }
+}
+
+/** Google Books タイトル・著者・出版社検索（中国語・英語・日本語対応） */
+function searchGoogleBooksByQuery_(title, author, publisher) {
+  try {
+    const apiKey = PropertiesService.getScriptProperties().getProperty('GOOGLE_BOOKS_API_KEY');
+    const structuredParts = [];
+    if (title) structuredParts.push('intitle:' + title);
+    if (author) structuredParts.push('inauthor:' + author);
+    if (publisher) structuredParts.push('inpublisher:' + publisher);
+
+    const queries = [structuredParts.join(' ')];
+    const plainQuery = [title, author, publisher].filter(Boolean).join(' ');
+    if (plainQuery && plainQuery !== queries[0]) {
+      queries.push(plainQuery);
+    }
+
+    for (let qIdx = 0; qIdx < queries.length; qIdx++) {
+      let url = 'https://www.googleapis.com/books/v1/volumes?maxResults=5&q=' + encodeURIComponent(queries[qIdx]);
+      if (apiKey) {
+        url += '&key=' + encodeURIComponent(apiKey);
+      }
+
+      const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+      if (res.getResponseCode() !== 200) continue;
+
+      const data = JSON.parse(res.getContentText());
+      if (!data.items || data.items.length === 0) continue;
+
+      return data.items
+        .filter(item => item && item.volumeInfo)
+        .map(item => {
+          const info = item.volumeInfo;
+          let isbn = '';
+          if (Array.isArray(info.industryIdentifiers)) {
+            const isbn13 = info.industryIdentifiers.find(id => id.type === 'ISBN_13');
+            const isbn10 = info.industryIdentifiers.find(id => id.type === 'ISBN_10');
+            isbn = normalizeIsbn_((isbn13 && isbn13.identifier) || (isbn10 && isbn10.identifier) || '');
+          }
+          return {
+            isbn: isbn,
+            title: String(info.title || '').trim(),
+            author: Array.isArray(info.authors) ? info.authors.join(', ') : '',
+            publisher: String(info.publisher || '').trim(),
+            year: extractYear_(info.publishedDate || '')
+          };
+        });
+    }
+    return [];
+  } catch (err) {
+    Logger.log('GoogleBooks query search error: ' + err.message);
+    return [];
+  }
+}
+
+/** Open Library タイトル・著者検索（国際書籍補完） */
+function searchOpenLibraryByQuery_(title, author, publisher) {
+  try {
+    const queryParts = ['limit=5'];
+    if (title) queryParts.push('title=' + encodeURIComponent(title));
+    if (author) queryParts.push('author=' + encodeURIComponent(author));
+    if (!title && !author && publisher) queryParts.push('q=' + encodeURIComponent(publisher));
+
+    const url = 'https://openlibrary.org/search.json?' + queryParts.join('&');
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) return [];
+
+    const data = JSON.parse(res.getContentText());
+    if (!Array.isArray(data.docs) || data.docs.length === 0) return [];
+
+    return data.docs.map(doc => {
+      let isbn = '';
+      if (Array.isArray(doc.isbn) && doc.isbn.length > 0) {
+        const isbn13 = doc.isbn.find(c => /^\d{13}$/.test(normalizeIsbn_(c)));
+        isbn = normalizeIsbn_(isbn13 || doc.isbn[0]);
+      }
+      return {
+        isbn: isbn,
+        title: String(doc.title || '').trim(),
+        author: Array.isArray(doc.author_name) ? doc.author_name.slice(0, 3).join(', ') : '',
+        publisher: Array.isArray(doc.publisher) ? String(doc.publisher[0] || '').trim() : '',
+        year: extractYear_(doc.first_publish_year || '')
+      };
+    });
+  } catch (err) {
+    Logger.log('OpenLibrary query search error: ' + err.message);
+    return [];
+  }
+}
+
+/**
+ * 複数ソースの検索候補を重複統合し、入力クエリとの一致度でスコア順に並べる
+ */
+function mergeBookCandidates_(candidates, queryTitle, queryAuthor, queryPublisher) {
+  const byKey = {};
+  const list = [];
+
+  candidates.forEach(item => {
+    const normIsbn = normalizeIsbn_(item.isbn || '');
+    const normTitle = normalizeForMatch_(item.title);
+    const normPub = normalizeForMatch_(item.publisher);
+    const key = normIsbn ? ('isbn:' + normIsbn) : ('tp:' + normTitle + '|' + normPub);
+
+    if (!byKey[key]) {
+      const entry = {
+        isbn: normIsbn,
+        title: item.title || '',
+        author: item.author || '',
+        publisher: item.publisher || '',
+        year: item.year || '',
+        sources: item.source ? [item.source] : []
+      };
+      byKey[key] = entry;
+      list.push(entry);
+    } else {
+      const target = byKey[key];
+      if (!target.isbn && normIsbn) target.isbn = normIsbn;
+      if (!target.title && item.title) target.title = item.title;
+      if (!target.author && item.author) target.author = item.author;
+      if (!target.publisher && item.publisher) target.publisher = item.publisher;
+      if (!target.year && item.year) target.year = item.year;
+      if (item.source && target.sources.indexOf(item.source) === -1) {
+        target.sources.push(item.source);
+      }
+    }
+  });
+
+  const qTitle = normalizeForMatch_(queryTitle);
+  const qAuthor = normalizeForMatch_(queryAuthor);
+  const qPub = normalizeForMatch_(queryPublisher);
+
+  list.forEach(c => {
+    let score = 0;
+    const cTitle = normalizeForMatch_(c.title);
+    const cAuthor = normalizeForMatch_(c.author);
+    const cPub = normalizeForMatch_(c.publisher);
+
+    if (qTitle) {
+      if (cTitle === qTitle) score += 50;
+      else if (cTitle.indexOf(qTitle) !== -1 || qTitle.indexOf(cTitle) !== -1) score += 30;
+    }
+    if (qAuthor && cAuthor) {
+      const authorToken = qAuthor.split(/[\s,、・]+/)[0];
+      if (cAuthor.indexOf(qAuthor) !== -1) score += 30;
+      else if (authorToken && cAuthor.indexOf(authorToken) !== -1) score += 18;
+    }
+    if (qPub && cPub && (cPub.indexOf(qPub) !== -1 || qPub.indexOf(cPub) !== -1)) {
+      score += 15;
+    }
+    // 情報充実度・複数ソース一致のボーナス
+    if (c.isbn) score += 6;
+    if (c.publisher) score += 4;
+    if (c.year) score += 2;
+    score += c.sources.length * 4;
+    c._score = score;
+  });
+
+  list.sort((a, b) => b._score - a._score);
+  return list.map(c => ({
+    isbn: c.isbn,
+    title: c.title,
+    author: c.author,
+    publisher: c.publisher,
+    year: c.year,
+    sources: c.sources
+  }));
+}
+
+function normalizeForMatch_(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[\s\u3000:：・\-―—.,、。()（）「」『』《》\[\]]+/g, '')
+    .trim();
+}
+
+function isHighConfidenceMatch_(rowTitle, rowAuthor, candidate) {
+  if (!candidate || !candidate.title) return false;
+  const rTitle = normalizeForMatch_(rowTitle);
+  const cTitle = normalizeForMatch_(candidate.title);
+  if (!rTitle || !cTitle) return false;
+
+  const titleMatched = (rTitle === cTitle) ||
+    (rTitle.length >= 4 && (cTitle.indexOf(rTitle) !== -1 || rTitle.indexOf(cTitle) !== -1));
+  if (!titleMatched) return false;
+
+  const rAuthor = normalizeForMatch_(rowAuthor);
+  const cAuthor = normalizeForMatch_(candidate.author);
+  if (!rAuthor || !cAuthor) return false;
+
+  // 著者の先頭2文字以上（漢字の姓など）が一致していることを条件とする
+  const authorPrefix = rAuthor.slice(0, Math.min(rAuthor.length, 2));
+  return cAuthor.indexOf(rAuthor) !== -1 || rAuthor.indexOf(cAuthor) !== -1 || (authorPrefix.length >= 2 && cAuthor.indexOf(authorPrefix) !== -1);
+}
+
+/**
+ * 既存データのうち、不足項目がある行を最大 limit 件ずつ複数書誌APIから安全に補完する（既入力の値は上書きしない）。
+ * allowTitleAuthor=true の場合、ISBNが空欄でも「タイトル＋著者」の両方がある行も高精度一致時のみ補完する。
+ */
+function enrichMissingBooks_(rawLimit, rawStartIndex, allowTitleAuthor) {
   const limit = Math.min(Math.max(parseInt(rawLimit, 10) || 15, 1), 30);
   const startIndex = Math.max(parseInt(rawStartIndex, 10) || 0, 0);
+  const useTitleAuthor = Boolean(allowTitleAuthor);
 
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
@@ -1048,15 +1424,21 @@ function enrichMissingBooks_(rawLimit, rawStartIndex) {
     for (let i = 1; i < values.length; i++) {
       const row = values[i];
       const isbn = normalizeIsbn_(row[colMap['ISBN']] || '');
-      if (!isbn) continue;
+      const titleVal = String(row[colMap['タイトル']] || '').trim();
+      const authorVal = String(row[colMap['著者']] || '').trim();
+      const publisherVal = String(row[colMap['出版社']] || '').trim();
+      const yearVal = String(row[colMap['出版年']] || '').trim();
 
-      const hasMissing =
-        !String(row[colMap['タイトル']] || '').trim() ||
-        !String(row[colMap['著者']] || '').trim() ||
-        !String(row[colMap['出版社']] || '').trim() ||
-        !String(row[colMap['出版年']] || '').trim();
+      const hasMissing = !isbn || !titleVal || !authorVal || !publisherVal || !yearVal;
+      if (!hasMissing) continue;
 
-      if (hasMissing) {
+      if (isbn) {
+        // ISBN あり: タイトル・著者・出版社・出版年のいずれかが空欄なら対象
+        if (!titleVal || !authorVal || !publisherVal || !yearVal) {
+          targetRowIndices.push(i);
+        }
+      } else if (useTitleAuthor && titleVal && authorVal) {
+        // ISBN なし: タイトル＋著者の両方があり、ISBN・出版社・出版年のいずれかが空欄なら対象
         targetRowIndices.push(i);
       }
     }
@@ -1069,11 +1451,34 @@ function enrichMissingBooks_(rawLimit, rawStartIndex) {
     slice.forEach(idx => {
       const row = values[idx];
       const isbn = normalizeIsbn_(row[colMap['ISBN']] || '');
-      const lookup = lookupBookByIsbn_(isbn, false);
+      const rowTitle = String(row[colMap['タイトル']] || '').trim();
+      const rowAuthor = String(row[colMap['著者']] || '').trim();
+      const rowPublisher = String(row[colMap['出版社']] || '').trim();
 
-      if (lookup.found) {
+      let matchedBook = null;
+      let matchedSources = [];
+
+      if (isbn) {
+        const lookup = lookupBookByIsbn_(isbn, false);
+        if (lookup.found && lookup.book) {
+          matchedBook = lookup.book;
+          matchedSources = lookup.sources || [];
+        }
+      } else if (useTitleAuthor && rowTitle && rowAuthor) {
+        const searchRes = searchBooksByQuery_(rowTitle, rowAuthor, rowPublisher);
+        if (searchRes.found && Array.isArray(searchRes.candidates) && searchRes.candidates.length > 0) {
+          const top = searchRes.candidates[0];
+          if (isHighConfidenceMatch_(rowTitle, rowAuthor, top)) {
+            matchedBook = top;
+            matchedSources = top.sources || [];
+          }
+        }
+      }
+
+      if (matchedBook) {
         const filledFields = [];
         const fieldMap = [
+          ['ISBN', 'isbn'],
           ['タイトル', 'title'],
           ['著者', 'author'],
           ['出版社', 'publisher'],
@@ -1082,8 +1487,8 @@ function enrichMissingBooks_(rawLimit, rawStartIndex) {
 
         fieldMap.forEach(([colName, key]) => {
           const colIdx = colMap[colName];
-          if (colIdx !== undefined && !String(row[colIdx] || '').trim() && lookup.book[key]) {
-            row[colIdx] = lookup.book[key];
+          if (colIdx !== undefined && !String(row[colIdx] || '').trim() && matchedBook[key]) {
+            row[colIdx] = matchedBook[key];
             filledFields.push(colName);
           }
         });
@@ -1096,10 +1501,10 @@ function enrichMissingBooks_(rawLimit, rawStartIndex) {
           updatedCount += 1;
           details.push({
             id: String(row[colMap['ID']] || ''),
-            isbn: isbn,
+            isbn: String(row[colMap['ISBN']] || ''),
             title: String(row[colMap['タイトル']] || ''),
             filledFields: filledFields,
-            sources: lookup.sources
+            sources: matchedSources
           });
         }
       }
@@ -1130,7 +1535,7 @@ function enrichMissingBooks_(rawLimit, rawStartIndex) {
  * GASエディタから直接テスト実行するための既存データ補完ラッパー（最大15件ずつ）
  */
 function runEnrichSample() {
-  const result = enrichMissingBooks_(15, 0);
+  const result = enrichMissingBooks_(15, 0, false);
   Logger.log(JSON.stringify(result, null, 2));
 }
 

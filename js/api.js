@@ -130,7 +130,15 @@ export const ApiClient = {
     });
   },
 
-  enrichBooks(limit = 15, startIndex = 0) {
-    return this.request('enrichBooks', { limit, startIndex });
+  searchBooks({ title = '', author = '', publisher = '' }) {
+    return this.request('searchBooks', { title, author, publisher });
+  },
+
+  enrichBooks(limit = 15, startIndex = 0, allowTitleAuthor = false) {
+    return this.request('enrichBooks', {
+      limit,
+      startIndex,
+      allowTitleAuthor: allowTitleAuthor ? 'true' : 'false'
+    });
   }
 };

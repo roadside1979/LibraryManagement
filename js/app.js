@@ -25,7 +25,9 @@ const state = {
   enrichNextIndex: 0,
   booklogRawEntries: [],
   booklogFileInfo: null,
-  booklogPlan: null
+  booklogPlan: null,
+  candidateModalMode: 'add',
+  candidateResults: []
 };
 
 let scanner = null;
@@ -125,6 +127,18 @@ function bindEvents() {
     lookupForAddForm(isbn);
   });
   document.getElementById('addBookForm').addEventListener('submit', handleAddBookSubmit);
+  document.getElementById('searchByQueryAddBtn').addEventListener('click', () => openCandidateSearch('add'));
+  document.getElementById('searchByQueryEditBtn').addEventListener('click', () => openCandidateSearch('edit'));
+  document.querySelectorAll('[data-ext-site]').forEach(btn => {
+    btn.addEventListener('click', () => openExternalBookSearch(btn.dataset.extSite, btn.dataset.extMode));
+  });
+
+  // 書誌候補選択モーダル
+  document.getElementById('closeCandidateModalBtn').addEventListener('click', closeCandidateModal);
+  document.getElementById('cancelCandidateBtn').addEventListener('click', closeCandidateModal);
+  document.getElementById('candidateModalBackdrop').addEventListener('click', (e) => {
+    if (e.target.id === 'candidateModalBackdrop') closeCandidateModal();
+  });
 
   // 編集モーダル
   document.getElementById('closeEditModalBtn').addEventListener('click', closeEditModal);
@@ -147,6 +161,10 @@ function bindEvents() {
   document.getElementById('confirmDeleteMasterBtn').addEventListener('click', handleConfirmDeleteMaster);
 
   // 設定・一括補完・ブクログCSV取り込み・ログアウト
+  document.getElementById('enrichAllowTitleAuthor').addEventListener('change', () => {
+    state.enrichNextIndex = 0;
+    renderSettingsInfo();
+  });
   document.getElementById('runEnrichBatchBtn').addEventListener('click', handleRunEnrichBatch);
   document.getElementById('booklogCsvFile').addEventListener('change', handleBooklogFileSelect);
   document.getElementById('booklogDefaultLocation').addEventListener('change', refreshBooklogPreview);
@@ -1061,19 +1079,26 @@ function renderSettingsInfo() {
     .join('');
 
   // 不足書誌情報の件数を算出
-  const missingCount = state.books.filter(b =>
+  const allowTitleAuthor = document.getElementById('enrichAllowTitleAuthor')?.checked || false;
+  const missingWithIsbn = state.books.filter(b =>
     b.isbn && (!b.title || !b.author || !b.publisher || !b.year)
   ).length;
+  const missingWithoutIsbn = state.books.filter(b =>
+    !b.isbn && b.title && b.author && (!b.publisher || !b.year || !b.isbn)
+  ).length;
+  const totalTargets = allowTitleAuthor ? (missingWithIsbn + missingWithoutIsbn) : missingWithIsbn;
 
-  document.getElementById('missingMetadataSummary').textContent =
-    `現在、ISBN があり「タイトル・著者・出版社・出版年」のいずれかが空欄の書籍は ${missingCount} 冊です。`;
-  document.getElementById('runEnrichBatchBtn').disabled = missingCount === 0;
+  document.getElementById('missingMetadataSummary').textContent = allowTitleAuthor
+    ? `補完候補: ${totalTargets} 冊（ISBNあり不足: ${missingWithIsbn} 冊 ／ ISBNなし［タイトル＋著者あり］: ${missingWithoutIsbn} 冊）`
+    : `補完候補: ${missingWithIsbn} 冊（ISBNがあり「タイトル・著者・出版社・出版年」のいずれかが空欄の書籍。他にISBNなし［タイトル＋著者あり］が ${missingWithoutIsbn} 冊あります）`;
+  document.getElementById('runEnrichBatchBtn').disabled = totalTargets === 0;
 }
 
 async function handleRunEnrichBatch() {
+  const allowTitleAuthor = document.getElementById('enrichAllowTitleAuthor')?.checked || false;
   setLoading(true, '既存データの不足書誌情報を最大15件補完中...');
   try {
-    const res = await ApiClient.enrichBooks(15, state.enrichNextIndex);
+    const res = await ApiClient.enrichBooks(15, state.enrichNextIndex, allowTitleAuthor);
     if (!res.success) {
       showToast(res.message || '補完処理に失敗しました。', 'error');
       return;
@@ -1290,6 +1315,161 @@ async function handleRunBooklogImport() {
   } finally {
     runBtn.disabled = false;
     clearBtn.disabled = false;
+  }
+}
+
+// ============================================================
+// タイトル・著者からの書誌候補検索 & 外部サイト確認
+// ============================================================
+
+async function openCandidateSearch(mode) {
+  const prefix = mode === 'edit' ? 'edit' : 'add';
+  const title = document.getElementById(`${prefix}Title`).value.trim();
+  const author = document.getElementById(`${prefix}Author`).value.trim();
+  const publisher = document.getElementById(`${prefix}Publisher`).value.trim();
+
+  if (!title && !author && !publisher) {
+    showToast('検索するにはタイトル・著者・出版社のいずれかを入力してください。', 'warning');
+    return;
+  }
+
+  setLoading(true, 'CiNii・NDL・Google Books・Open Library を横断検索中...');
+  try {
+    const res = await ApiClient.searchBooks({ title, author, publisher });
+    if (!res.success) {
+      showToast(res.message || '候補検索に失敗しました。', 'error');
+      return;
+    }
+
+    if (!res.found || !Array.isArray(res.candidates) || res.candidates.length === 0) {
+      showToast('一致する書誌候補が見つかりませんでした。外部サイト確認ボタンもご活用ください。', 'warning');
+      return;
+    }
+
+    state.candidateModalMode = mode;
+    state.candidateResults = res.candidates;
+    renderCandidateModal(res.candidates, { title, author, publisher }, res.sources || []);
+    document.getElementById('candidateModalBackdrop').classList.remove('hidden');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+function renderCandidateModal(candidates, query, sources) {
+  const queryParts = [];
+  if (query.title) queryParts.push(`タイトル:「${query.title}」`);
+  if (query.author) queryParts.push(`著者:「${query.author}」`);
+  if (query.publisher) queryParts.push(`出版社:「${query.publisher}」`);
+
+  document.getElementById('candidateSearchSummary').textContent =
+    `${queryParts.join(' ／ ')} で ${candidates.length} 件の候補が見つかりました（参照元: ${sources.join(' + ')}）。正しい書籍を選択してください。`;
+
+  const modeBox = document.getElementById('candidateApplyModeBox');
+  const isEdit = state.candidateModalMode === 'edit';
+  modeBox.classList.toggle('hidden', !isEdit);
+  if (isEdit) {
+    const defaultRadio = modeBox.querySelector('input[value="fillEmpty"]');
+    if (defaultRadio) defaultRadio.checked = true;
+  }
+
+  const listEl = document.getElementById('candidateList');
+  listEl.innerHTML = candidates.map((c, idx) => `
+    <div class="candidate-item">
+      <div class="candidate-info">
+        <div class="candidate-title">${escapeHtml(c.title || '（無題）')}</div>
+        <div class="candidate-meta">
+          ${c.author ? `<span>著者: ${escapeHtml(c.author)}</span>` : ''}
+          ${c.publisher ? `<span>出版社: ${escapeHtml(c.publisher)}</span>` : ''}
+          ${c.year ? `<span>${escapeHtml(c.year)}年</span>` : ''}
+          ${c.isbn ? `<span>ISBN: ${escapeHtml(c.isbn)}</span>` : '<span>ISBNなし</span>'}
+        </div>
+        <div class="badges" style="margin-top:6px;">
+          ${(c.sources || []).map(s => `<span class="badge badge-source">${escapeHtml(s)}</span>`).join('')}
+        </div>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" data-candidate-idx="${idx}">反映</button>
+    </div>
+  `).join('');
+
+  listEl.querySelectorAll('[data-candidate-idx]').forEach(btn => {
+    btn.addEventListener('click', () => applySelectedCandidate(Number(btn.dataset.candidateIdx)));
+  });
+}
+
+function applySelectedCandidate(index) {
+  const candidate = state.candidateResults[index];
+  if (!candidate) return;
+
+  const isEdit = state.candidateModalMode === 'edit';
+  const prefix = isEdit ? 'edit' : 'add';
+  const modeRadio = document.querySelector('input[name="candidateApplyMode"]:checked');
+  const fillEmptyOnly = isEdit ? (!modeRadio || modeRadio.value === 'fillEmpty') : false;
+
+  const fields = [
+    [`${prefix}Isbn`, 'isbn', 'ISBN'],
+    [`${prefix}Title`, 'title', 'タイトル'],
+    [`${prefix}Author`, 'author', '著者'],
+    [`${prefix}Publisher`, 'publisher', '出版社'],
+    [`${prefix}Year`, 'year', '出版年']
+  ];
+
+  const updatedLabels = [];
+  fields.forEach(([elId, key, label]) => {
+    const el = document.getElementById(elId);
+    const val = candidate[key] || '';
+    if (!el || !val) return;
+    if (fillEmptyOnly && el.value.trim()) return;
+    el.value = val;
+    updatedLabels.push(label);
+  });
+
+  const bannerId = isEdit ? 'editSourceBanner' : 'lookupSourceBanner';
+  const banner = document.getElementById(bannerId);
+  if (banner) {
+    banner.textContent = updatedLabels.length > 0
+      ? `反映した項目: ${updatedLabels.join('・')}（参照元: ${(candidate.sources || []).join(' + ')}）`
+      : '空欄の項目はすでに埋まっていたため変更しませんでした。';
+    banner.classList.remove('hidden');
+  }
+
+  closeCandidateModal();
+  if (updatedLabels.length > 0) {
+    showToast(`${updatedLabels.join('・')} を反映しました。`, 'success');
+  } else {
+    showToast('空欄の項目がなかったため変更しませんでした。');
+  }
+}
+
+function closeCandidateModal() {
+  document.getElementById('candidateModalBackdrop').classList.add('hidden');
+}
+
+function openExternalBookSearch(site, mode) {
+  const prefix = mode === 'edit' ? 'edit' : 'add';
+  const isbn = document.getElementById(`${prefix}Isbn`).value.trim();
+  const title = document.getElementById(`${prefix}Title`).value.trim();
+  const author = document.getElementById(`${prefix}Author`).value.trim();
+
+  const query = isbn || [title, author].filter(Boolean).join(' ');
+  if (!query) {
+    showToast('検索する ISBN またはタイトル・著者を入力してください。', 'warning');
+    return;
+  }
+
+  const encoded = encodeURIComponent(query);
+  let url = '';
+  if (site === 'douban') {
+    url = `https://search.douban.com/book/subject_search?search_text=${encoded}`;
+  } else if (site === 'cinii') {
+    url = `https://ci.nii.ac.jp/books/search?q=${encoded}`;
+  } else if (site === 'worldcat') {
+    url = `https://search.worldcat.org/search?q=${encoded}`;
+  }
+
+  if (url) {
+    window.open(url, '_blank', 'noopener,noreferrer');
   }
 }
 
