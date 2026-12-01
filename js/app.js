@@ -1,8 +1,14 @@
 import { ApiClient } from './api.js';
 import { BarcodeScanner } from './scanner.js';
 import { decodeCsvFile, parseCsvText, extractBooklogEntries, buildImportPlan } from './booklog.js';
-import { normalizeKanji } from './kanji.js';
-import { isHttpUrl, parseExternalBookText } from './external-parser.js';
+import { normalizeKanji, buildKanjiVariants, stripSubtitle } from './kanji.js';
+import {
+  isHttpUrl,
+  parseExternalBookText,
+  fetchCiNiiFromUrlDirectly,
+  searchCiNiiDirectly,
+  buildBookExtractBookmarklet
+} from './external-parser.js';
 
 const PAGE_SIZE = 50;
 const BOOKLOG_CHUNK_SIZE = 100;
@@ -195,6 +201,28 @@ function bindEvents() {
   document.getElementById('runBooklogImportBtn').addEventListener('click', handleRunBooklogImport);
   document.getElementById('clearBooklogBtn').addEventListener('click', clearBooklogImportState);
   document.getElementById('logoutBtn').addEventListener('click', handleLogout);
+
+  // 豆瓣/CiNii 抽出ブックマークレット設定
+  const bmHref = buildBookExtractBookmarklet();
+  const bmLink = document.getElementById('bookmarkletLink');
+  if (bmLink) {
+    bmLink.setAttribute('href', bmHref);
+    bmLink.addEventListener('click', (e) => {
+      e.preventDefault();
+      showToast('このボタンをブラウザのブックマークバーへドラッグして登録してください。');
+    });
+  }
+  const copyBmBtn = document.getElementById('copyBookmarkletBtn');
+  if (copyBmBtn) {
+    copyBmBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(bmHref);
+        showToast('ブックマークレットのコードをコピーしました。新規ブックマークの URL 欄に貼り付けてください。', 'success');
+      } catch (_) {
+        prompt('以下をコピーしてブックマークの URL 欄に貼り付けてください:', bmHref);
+      }
+    });
+  }
 }
 
 // ============================================================
@@ -619,7 +647,23 @@ async function lookupBookHybrid(rawIsbn) {
     sources.push('openBD');
   }
 
-  // 2. 全項目が揃っていなければ GAS 側の複数書誌API（NDL / CiNii / Google Books / Open Library）で相互補完
+  // 1.5 不足があればブラウザから直接 CiNii Books (CORS許可・日本IP) に問い合わせ
+  if (!(merged.title && merged.author && merged.publisher && merged.year)) {
+    const ciniiItems = await searchCiNiiDirectly({ isbn, count: 1 });
+    if (ciniiItems.length > 0) {
+      const c = ciniiItems[0];
+      let contributed = false;
+      ['title', 'author', 'publisher', 'year'].forEach(field => {
+        if (!merged[field] && c[field]) {
+          merged[field] = c[field];
+          contributed = true;
+        }
+      });
+      if (contributed) sources.push('CiNii');
+    }
+  }
+
+  // 2. 全項目が揃っていなければ GAS 側の複数書誌API（NDL / Google Books / Open Library）で相互補完
   const isComplete = Boolean(merged.title && merged.author && merged.publisher && merged.year);
   if (!isComplete) {
     try {
@@ -1377,20 +1421,54 @@ async function handleCandidateRetrySubmit(e) {
 }
 
 async function executeCandidateSearch(query) {
-  setLoading(true, '異体字・あいまい検索で複数データベースを横断検索中...');
+  setLoading(true, 'CiNii（直接）・NDL・Google Books・Open Library を横断検索中...');
   try {
-    const res = await ApiClient.searchBooks(query);
-    if (!res.success) {
-      showToast(res.message || '候補検索に失敗しました。', 'error');
-      return;
+    const rawTitle = String(query.title || '').trim();
+    const rawAuthor = String(query.author || '').trim();
+    const cleanTitle = stripSubtitle(rawTitle) || rawTitle;
+    const titleVariants = buildKanjiVariants(cleanTitle);
+
+    // 1. ブラウザから直接 CiNii Books を並列検索（日本IPのため高速・安定）
+    const directCiNiiPromises = [];
+    if (cleanTitle) {
+      directCiNiiPromises.push(searchCiNiiDirectly({ title: cleanTitle, count: 8 }));
+      titleVariants.slice(1, 3).forEach(v => {
+        directCiNiiPromises.push(searchCiNiiDirectly({ title: v, count: 6 }));
+      });
+    } else if (rawAuthor) {
+      directCiNiiPromises.push(searchCiNiiDirectly({ author: rawAuthor, count: 8 }));
     }
 
-    state.candidateResults = Array.isArray(res.candidates) ? res.candidates : [];
+    // 2. 同時に GAS 側の複数ソース検索（NDL / Google Books / Open Library / CiNii）も並列実行
+    const [directLists, gasRes] = await Promise.all([
+      Promise.all(directCiNiiPromises),
+      ApiClient.searchBooks(query).catch(() => ({ success: false, candidates: [], sources: [] }))
+    ]);
+
+    const combined = [];
+    const sourcesSet = new Set();
+
+    directLists.forEach(list => {
+      list.forEach(item => {
+        combined.push(item);
+        sourcesSet.add('CiNii');
+      });
+    });
+
+    if (gasRes && gasRes.success && Array.isArray(gasRes.candidates)) {
+      gasRes.candidates.forEach(item => combined.push(item));
+      (gasRes.sources || []).forEach(s => sourcesSet.add(s));
+    }
+
+    const merged = mergeFrontendCandidates(combined, cleanTitle, rawAuthor);
+    const variants = Array.from(new Set([...titleVariants, ...(gasRes?.searchedVariants || [])])).filter(Boolean);
+
+    state.candidateResults = merged;
     renderCandidateModal(
-      state.candidateResults,
+      merged,
       query,
-      res.sources || [],
-      res.searchedVariants || []
+      Array.from(sourcesSet),
+      variants
     );
     document.getElementById('candidateModalBackdrop').classList.remove('hidden');
   } catch (err) {
@@ -1398,6 +1476,67 @@ async function executeCandidateSearch(query) {
   } finally {
     setLoading(false);
   }
+}
+
+function mergeFrontendCandidates(items, cleanTitle, rawAuthor) {
+  const byKey = new Map();
+  const list = [];
+
+  items.forEach(item => {
+    if (!item || !item.title) return;
+    const normIsbn = String(item.isbn || '').replace(/[-\s]/g, '').toUpperCase().trim();
+    const normT = normalizeSearchText(item.title);
+    const normP = normalizeSearchText(item.publisher);
+    const key = normIsbn ? `isbn:${normIsbn}` : `tp:${normT}|${normP}`;
+
+    if (!byKey.has(key)) {
+      const entry = {
+        isbn: normIsbn,
+        title: item.title || '',
+        author: item.author || '',
+        publisher: item.publisher || '',
+        year: item.year || '',
+        sources: Array.isArray(item.sources) ? [...item.sources] : []
+      };
+      byKey.set(key, entry);
+      list.push(entry);
+    } else {
+      const target = byKey.get(key);
+      if (!target.isbn && normIsbn) target.isbn = normIsbn;
+      if (!target.author && item.author) target.author = item.author;
+      if (!target.publisher && item.publisher) target.publisher = item.publisher;
+      if (!target.year && item.year) target.year = item.year;
+      (item.sources || []).forEach(s => {
+        if (target.sources.indexOf(s) === -1) target.sources.push(s);
+      });
+    }
+  });
+
+  const qT = normalizeSearchText(cleanTitle).replace(/[\s:：・\-―—.,、。()（）「」『』《》\[\]\/／]+/g, '');
+  const qA = normalizeSearchText(rawAuthor).replace(/[\s,、・]+/g, '');
+
+  list.forEach(c => {
+    let score = 0;
+    const cT = normalizeSearchText(c.title).replace(/[\s:：・\-―—.,、。()（）「」『』《》\[\]\/／]+/g, '');
+    const cA = normalizeSearchText(c.author).replace(/[\s,、・]+/g, '');
+    if (qT && cT) {
+      if (cT === qT) score += 60;
+      else if (cT.includes(qT) || qT.includes(cT)) score += 40;
+    }
+    if (qA && cA) {
+      const prefix = qA.slice(0, 2);
+      if (cA.includes(qA) || qA.includes(cA)) score += 30;
+      else if (prefix.length >= 2 && cA.includes(prefix)) score += 18;
+    }
+    if (c.isbn) score += 6;
+    if (c.publisher) score += 4;
+    if (c.year) score += 2;
+    score += c.sources.length * 4;
+    c._score = score;
+  });
+
+  list.sort((a, b) => b._score - a._score);
+  return list.slice(0, 20);
 }
 
 function renderCandidateModal(candidates, query, sources, searchedVariants) {
@@ -1581,27 +1720,54 @@ async function handleExternalImport(mode, overrideText = null) {
   let sourceLabel = '';
 
   if (isHttpUrl(rawText)) {
-    setLoading(true, 'URL から書誌情報を取得中...');
-    try {
-      const res = await ApiClient.importFromUrl(rawText);
-      if (res && res.success && res.found && res.book) {
-        book = res.book;
-        sourceLabel = res.source || '外部URL';
-      } else {
-        const msg = (res && res.message) || 'URL からの自動取得に失敗しました。ページ上の書誌テキストをコピーして貼り付けてください。';
-        const banner = document.getElementById(bannerId);
-        if (banner) {
-          banner.textContent = msg;
-          banner.classList.remove('hidden');
+    // 1. CiNii Books URL はブラウザから直接 JSON-LD を高速・確実に取得 (CORS許可)
+    if (/ci\.nii\.ac\.jp\/ncid\/[A-Za-z0-9]+/i.test(rawText)) {
+      setLoading(true, 'CiNii Books から書誌情報を取得中...');
+      try {
+        const directBook = await fetchCiNiiFromUrlDirectly(rawText);
+        if (directBook) {
+          book = directBook;
+          sourceLabel = directBook.source || 'CiNii Books URL';
         }
-        showToast(msg, 'warning');
+      } catch (err) {
+        showToast(err.message, 'error');
         return;
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      showToast(err.message, 'error');
+    } else if (/douban\.com\/subject\/\d+/i.test(rawText)) {
+      // 豆瓣は外部サーバーからの直接アクセスを制限しているため、テキスト貼り付け/ブックマークレットへ明確に案内
+      const msg = '豆瓣読書は外部サーバーからの URL 直接取得を制限しているため、豆瓣ページ上の「タイトル〜ISBN」をコピーしてこの欄に貼り付けるか、データ管理タブの「豆瓣ワンクリック抽出ブックマークレット」をお使いください（0.1秒で自動反映されます）。';
+      const banner = document.getElementById(bannerId);
+      if (banner) {
+        banner.textContent = msg;
+        banner.classList.remove('hidden');
+      }
+      showToast('豆瓣は URL ではなく、ページ上の「タイトル〜ISBN」をコピーして貼り付けてください。', 'warning');
       return;
-    } finally {
-      setLoading(false);
+    } else {
+      setLoading(true, 'URL から書誌情報を取得中...');
+      try {
+        const res = await ApiClient.importFromUrl(rawText);
+        if (res && res.success && res.found && res.book) {
+          book = res.book;
+          sourceLabel = res.source || '外部URL';
+        } else {
+          const msg = (res && res.message) || 'URL からの自動取得に失敗しました。ページ上の書誌テキストをコピーして貼り付けてください。';
+          const banner = document.getElementById(bannerId);
+          if (banner) {
+            banner.textContent = msg;
+            banner.classList.remove('hidden');
+          }
+          showToast(msg, 'warning');
+          return;
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+        return;
+      } finally {
+        setLoading(false);
+      }
     }
   } else {
     const parsed = parseExternalBookText(rawText);

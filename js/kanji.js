@@ -49,21 +49,41 @@ const KANJI_VARIANT_GROUPS = [
   '靜静', '飜翻', '餘余', '驛駅', '騷騒', '髓髄', '髮髪', '齒歯', '齡齢', '龍竜', '龜亀'
 ];
 
-const KANJI_CANONICAL_MAP = (() => {
-  const map = {};
+const KANJI_MAPS = (() => {
+  const toCanonical = {};
+  const toTraditional = {};
+  const toSimplified = {};
   KANJI_VARIANT_GROUPS.forEach(group => {
     const chars = Array.from(group);
     if (chars.length < 2) return;
-    const canonical = chars[0];
+    const trad = chars[0];
+    const simp = chars[chars.length - 1];
     chars.forEach(ch => {
-      if (!map[ch]) map[ch] = canonical;
+      if (!toCanonical[ch]) toCanonical[ch] = trad;
+      if (!toTraditional[ch]) toTraditional[ch] = trad;
+      if (!toSimplified[ch]) toSimplified[ch] = simp;
     });
   });
-  return map;
+  return { toCanonical, toTraditional, toSimplified };
 })();
 
 export function normalizeKanji(text) {
   return Array.from(String(text || ''))
-    .map(ch => KANJI_CANONICAL_MAP[ch] || ch)
+    .map(ch => KANJI_MAPS.toCanonical[ch] || ch)
     .join('');
+}
+
+export function buildKanjiVariants(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return [];
+  const trad = Array.from(clean).map(ch => KANJI_MAPS.toTraditional[ch] || ch).join('');
+  const simp = Array.from(clean).map(ch => KANJI_MAPS.toSimplified[ch] || ch).join('');
+  const set = new Set([clean, trad, simp].filter(Boolean));
+  return Array.from(set);
+}
+
+export function stripSubtitle(title) {
+  const clean = String(title || '').trim();
+  if (!clean) return '';
+  return clean.split(/[:：―—\-－(（\[［\/／]/)[0].trim();
 }

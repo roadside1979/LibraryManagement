@@ -134,3 +134,136 @@ function extractYear(raw) {
   const digits = /^(1\d{3}|20\d{2})/.exec(str);
   return digits ? digits[1] : '';
 }
+
+/**
+ * CiNii Books URL (https://ci.nii.ac.jp/ncid/XXXX) からブラウザ直接 JSON-LD を取得して書誌5項目を抽出
+ */
+export async function fetchCiNiiFromUrlDirectly(rawUrl) {
+  const match = /ci\.nii\.ac\.jp\/ncid\/([A-Za-z0-9]+)/i.exec(String(rawUrl || '').trim());
+  if (!match) return null;
+
+  const ncid = match[1];
+  const res = await fetch(`https://ci.nii.ac.jp/ncid/${encodeURIComponent(ncid)}.json`);
+  if (!res.ok) {
+    throw new Error(`CiNii から取得できませんでした（HTTP ${res.status}）。`);
+  }
+
+  const data = await res.json();
+  const graph = Array.isArray(data['@graph']) ? data['@graph'][0] : data;
+  if (!graph) return null;
+
+  const title = extractCiNiiJsonLdText(graph['dc:title'] || graph.title, true);
+  const author = extractCiNiiJsonLdText(graph['dc:creator'], false) ||
+    (Array.isArray(graph['foaf:maker'])
+      ? graph['foaf:maker'].map(m => extractCiNiiJsonLdText(m && m['foaf:name'], true)).filter(Boolean).join(', ')
+      : '');
+  const publisher = extractCiNiiJsonLdText(graph['dc:publisher'], true);
+  const year = extractYear(
+    extractCiNiiJsonLdText(graph['dc:date'], false) ||
+    extractCiNiiJsonLdText(graph['prism:publicationDate'], false)
+  );
+  const isbn = extractIsbnFromCiNiiJson(graph);
+
+  return {
+    isbn,
+    title,
+    author: author.replace(/\s+/g, ' ').trim(),
+    publisher,
+    year,
+    source: 'CiNii Books URL'
+  };
+}
+
+/**
+ * ブラウザから直接 CiNii Books OpenSearch API (CORS許可・キー不要) を検索
+ */
+export async function searchCiNiiDirectly({ isbn = '', title = '', author = '', publisher = '', q = '', count = 8 }) {
+  try {
+    const params = new URLSearchParams();
+    params.set('format', 'json');
+    params.set('count', String(count));
+    if (isbn) params.set('isbn', isbn);
+    if (title) params.set('title', title);
+    if (author) params.set('author', author);
+    if (publisher) params.set('publisher', publisher);
+    if (q) params.set('q', q);
+
+    const res = await fetch(`https://ci.nii.ac.jp/books/opensearch/search?${params.toString()}`);
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    const graph = data && data['@graph'];
+    if (!Array.isArray(graph) || !graph[0] || !Array.isArray(graph[0].items)) return [];
+
+    return graph[0].items.map(item => ({
+      isbn: extractIsbnFromCiNiiJson(item),
+      title: String(item.title || '').trim(),
+      author: extractCiNiiJsonLdText(item['dc:creator'], false),
+      publisher: extractCiNiiJsonLdText(item['dc:publisher'], false),
+      year: extractYear(item['dc:date'] || item['prism:publicationDate'] || ''),
+      sources: ['CiNii']
+    })).filter(b => b.title);
+  } catch (_) {
+    return [];
+  }
+}
+
+function extractCiNiiJsonLdText(val, excludeKanaReading) {
+  if (!val) return '';
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val)) {
+    const filtered = excludeKanaReading
+      ? val.filter(v => !(v && typeof v === 'object' && v['@language'] === 'ja-hrkt'))
+      : val;
+    const target = filtered.length > 0 ? filtered : val;
+    return target.map(v => extractCiNiiJsonLdText(v, excludeKanaReading)).filter(Boolean).join(', ');
+  }
+  if (typeof val === 'object') {
+    if (excludeKanaReading && val['@language'] === 'ja-hrkt') return '';
+    return String(val['@value'] || val.name || '').trim();
+  }
+  return String(val).trim();
+}
+
+function extractIsbnFromCiNiiJson(item) {
+  const candidates = [];
+  const hasPart = item['dcterms:hasPart'];
+  if (Array.isArray(hasPart)) {
+    hasPart.forEach(p => {
+      const id = p && (p['@id'] || p);
+      if (id) candidates.push(String(id));
+    });
+  }
+  const dcId = item['dc:identifier'];
+  if (Array.isArray(dcId)) dcId.forEach(v => candidates.push(String(v)));
+  else if (dcId) candidates.push(String(dcId));
+
+  for (let i = 0; i < candidates.length; i++) {
+    const m = /urn:isbn:([0-9Xx-]+)/i.exec(candidates[i]);
+    if (m) return normalizeIsbn(m[1]);
+  }
+  return '';
+}
+
+/**
+ * 豆瓣読書 / CiNii Books 等のページ上で1クリックすると書誌5項目をクリップボードにコピーする
+ * PCブラウザ向けブックマークレット文字列を生成する。
+ */
+export function buildBookExtractBookmarklet() {
+  const code = `(function(){
+    var t='',info='';
+    var h1=document.querySelector('h1 span[property="v:itemreviewed"],h1');
+    if(h1)t=(h1.innerText||h1.textContent||'').trim();
+    var box=document.querySelector('#info,.bibliographic-info,main');
+    info=box?(box.innerText||box.textContent||''):(document.body.innerText||'');
+    var out=(t?('書名: '+t+'\\n'):'')+info.slice(0,1800);
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(out).then(function(){
+        alert('書誌情報をコピーしました！\\n蔵書管理アプリに戻り「📋 クリップボードから自動取り込み」を押してください。');
+      }).catch(function(){prompt('以下をコピーして蔵書管理アプリへ貼り付けてください:',out);});
+    }else{
+      prompt('以下をコピーして蔵書管理アプリへ貼り付けてください:',out);
+    }
+  })();`;
+  return 'javascript:' + code.replace(/\s+/g, ' ').trim();
+}

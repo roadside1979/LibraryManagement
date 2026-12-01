@@ -174,10 +174,13 @@
                 <button type="button" class="btn btn-ghost btn-sm" data-ext-site="worldcat" data-ext-mode="add">WorldCat</button>
               </div>
               <details class="external-import-details">
-                <summary>📋 豆瓣・CiNii等で見つけた本を自動取り込み（URL または 書誌テキスト貼り付け）</summary>
+                <summary>📋 豆瓣・CiNii等で見つけた本を自動取り込み（CiNii URL または 書誌テキスト貼り付け）</summary>
                 <div class="external-import-body">
-                  <p class="external-import-hint">豆瓣読書や CiNii の書籍ページ URL、またはページ上の「タイトル〜ISBN」をコピーして貼り付けると、各欄へ自動入力されます。</p>
-                  <textarea id="externalImportAddInput" class="input external-textarea" rows="3" placeholder="例: https://book.douban.com/subject/... または 豆瓣の書誌部分（タイトル・作者・出版社・出版年・ISBN）をそのまま貼り付け"></textarea>
+                  <p class="external-import-hint">
+                    <strong>CiNii Books</strong> は書籍ページ URL（<code>https://ci.nii.ac.jp/ncid/...</code>）をそのまま貼り付けられます。<br>
+                    <strong>豆瓣読書</strong> はアクセス制限のため URL ではなく、ページ上の<strong>「タイトル〜ISBN」をコピーして貼り付け</strong>（またはデータ管理タブのブックマークレット）で一瞬で取り込めます。
+                  </p>
+                  <textarea id="externalImportAddInput" class="input external-textarea" rows="3" placeholder="CiNii の URL、または豆瓣ページ上の書誌部分（タイトル・作者・出版社・出版年・ISBN）を貼り付け"></textarea>
                   <div class="external-import-actions">
                     <button type="button" id="applyExternalAddBtn" class="btn btn-primary btn-sm">✨ 貼り付けた内容を取り込む</button>
                     <button type="button" id="pasteExternalAddBtn" class="btn btn-secondary btn-sm">📋 クリップボードから自動取り込み</button>
@@ -349,6 +352,17 @@
         </div>
 
         <div class="panel">
+          <h2 class="panel-title">豆瓣読書・CiNii ワンクリック抽出ブックマークレット（PC用）</h2>
+          <p class="panel-desc">
+            下のボタンを PC ブラウザの<strong>ブックマークバーにドラッグ＆ドロップ</strong>して登録しておくと、豆瓣読書などの書籍ページを開いた状態で1クリックするだけで書誌情報を自動コピーできます。あとはこのアプリで「📋 クリップボードから自動取り込み」を押すだけで入力完了します。
+          </p>
+          <div class="booklog-actions">
+            <a id="bookmarkletLink" href="#" class="btn btn-primary btn-sm" style="text-decoration:none;">📚 豆瓣/CiNiiから書誌コピー</a>
+            <button type="button" id="copyBookmarkletBtn" class="btn btn-secondary btn-sm">コードをコピー</button>
+          </div>
+        </div>
+
+        <div class="panel">
           <h2 class="panel-title">セキュリティ / ログアウト</h2>
           <p class="panel-desc">共有PCなどから離れる場合はログアウトして保存パスワードを削除してください。</p>
           <button type="button" id="logoutBtn" class="btn btn-secondary">ログアウト</button>
@@ -425,10 +439,12 @@
             <button type="button" class="btn btn-ghost btn-sm" data-ext-site="worldcat" data-ext-mode="edit">WorldCat</button>
           </div>
           <details class="external-import-details">
-            <summary>📋 豆瓣・CiNii等で見つけた本を自動取り込み（URL または 書誌テキスト貼り付け）</summary>
+            <summary>📋 豆瓣・CiNii等で見つけた本を自動取り込み（CiNii URL または 書誌テキスト貼り付け）</summary>
             <div class="external-import-body">
-              <p class="external-import-hint">豆瓣読書や CiNii の書籍ページ URL、またはページ上の書誌部分（タイトル〜ISBN）をコピーして貼り付けると自動補完されます。</p>
-              <textarea id="externalImportEditInput" class="input external-textarea" rows="3" placeholder="URL または 豆瓣等の書誌テキストを貼り付け"></textarea>
+              <p class="external-import-hint">
+                <strong>CiNii</strong> は URL をそのまま貼り付け可。<strong>豆瓣読書</strong> はページ上の「タイトル〜ISBN」をコピーして貼り付け（またはブックマークレット）で即取り込めます。
+              </p>
+              <textarea id="externalImportEditInput" class="input external-textarea" rows="3" placeholder="CiNii の URL、または豆瓣等の書誌テキストを貼り付け"></textarea>
               <label class="checkbox-row" style="font-size:0.82rem; margin:6px 0 8px;">
                 <input type="checkbox" id="externalEditFillEmptyOnly" checked>
                 <span>空欄の項目だけ補完する（チェックを外すと上書き）</span>
