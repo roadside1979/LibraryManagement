@@ -173,6 +173,17 @@
                 <button type="button" class="btn btn-ghost btn-sm" data-ext-site="cinii" data-ext-mode="add">CiNii Books</button>
                 <button type="button" class="btn btn-ghost btn-sm" data-ext-site="worldcat" data-ext-mode="add">WorldCat</button>
               </div>
+              <details class="external-import-details">
+                <summary>📋 豆瓣・CiNii等で見つけた本を自動取り込み（URL または 書誌テキスト貼り付け）</summary>
+                <div class="external-import-body">
+                  <p class="external-import-hint">豆瓣読書や CiNii の書籍ページ URL、またはページ上の「タイトル〜ISBN」をコピーして貼り付けると、各欄へ自動入力されます。</p>
+                  <textarea id="externalImportAddInput" class="input external-textarea" rows="3" placeholder="例: https://book.douban.com/subject/... または 豆瓣の書誌部分（タイトル・作者・出版社・出版年・ISBN）をそのまま貼り付け"></textarea>
+                  <div class="external-import-actions">
+                    <button type="button" id="applyExternalAddBtn" class="btn btn-primary btn-sm">✨ 貼り付けた内容を取り込む</button>
+                    <button type="button" id="pasteExternalAddBtn" class="btn btn-secondary btn-sm">📋 クリップボードから自動取り込み</button>
+                  </div>
+                </div>
+              </details>
             </div>
 
             <div class="form-grid">
@@ -413,6 +424,21 @@
             <button type="button" class="btn btn-ghost btn-sm" data-ext-site="cinii" data-ext-mode="edit">CiNii Books</button>
             <button type="button" class="btn btn-ghost btn-sm" data-ext-site="worldcat" data-ext-mode="edit">WorldCat</button>
           </div>
+          <details class="external-import-details">
+            <summary>📋 豆瓣・CiNii等で見つけた本を自動取り込み（URL または 書誌テキスト貼り付け）</summary>
+            <div class="external-import-body">
+              <p class="external-import-hint">豆瓣読書や CiNii の書籍ページ URL、またはページ上の書誌部分（タイトル〜ISBN）をコピーして貼り付けると自動補完されます。</p>
+              <textarea id="externalImportEditInput" class="input external-textarea" rows="3" placeholder="URL または 豆瓣等の書誌テキストを貼り付け"></textarea>
+              <label class="checkbox-row" style="font-size:0.82rem; margin:6px 0 8px;">
+                <input type="checkbox" id="externalEditFillEmptyOnly" checked>
+                <span>空欄の項目だけ補完する（チェックを外すと上書き）</span>
+              </label>
+              <div class="external-import-actions">
+                <button type="button" id="applyExternalEditBtn" class="btn btn-primary btn-sm">✨ 貼り付けた内容を取り込む</button>
+                <button type="button" id="pasteExternalEditBtn" class="btn btn-secondary btn-sm">📋 クリップボードから自動取り込み</button>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div class="form-grid">

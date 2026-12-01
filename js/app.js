@@ -2,6 +2,7 @@ import { ApiClient } from './api.js';
 import { BarcodeScanner } from './scanner.js';
 import { decodeCsvFile, parseCsvText, extractBooklogEntries, buildImportPlan } from './booklog.js';
 import { normalizeKanji } from './kanji.js';
+import { isHttpUrl, parseExternalBookText } from './external-parser.js';
 
 const PAGE_SIZE = 50;
 const BOOKLOG_CHUNK_SIZE = 100;
@@ -136,6 +137,10 @@ function bindEvents() {
   document.getElementById('addBookForm').addEventListener('submit', handleAddBookSubmit);
   document.getElementById('searchByQueryAddBtn').addEventListener('click', () => openCandidateSearch('add'));
   document.getElementById('searchByQueryEditBtn').addEventListener('click', () => openCandidateSearch('edit'));
+  document.getElementById('applyExternalAddBtn').addEventListener('click', () => handleExternalImport('add'));
+  document.getElementById('pasteExternalAddBtn').addEventListener('click', () => handlePasteAndExternalImport('add'));
+  document.getElementById('applyExternalEditBtn').addEventListener('click', () => handleExternalImport('edit'));
+  document.getElementById('pasteExternalEditBtn').addEventListener('click', () => handlePasteAndExternalImport('edit'));
   document.querySelectorAll('[data-ext-site]').forEach(btn => {
     btn.addEventListener('click', () => openExternalBookSearch(btn.dataset.extSite, btn.dataset.extMode));
   });
@@ -1527,6 +1532,119 @@ function openExternalBookSearch(site, mode) {
 
   if (url) {
     window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+// ============================================================
+// 外部サイト（豆瓣・CiNii等）URL / テキスト貼り付け自動取り込み
+// ============================================================
+
+async function handlePasteAndExternalImport(mode) {
+  const inputId = mode === 'edit' ? 'externalImportEditInput' : 'externalImportAddInput';
+  if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+    showToast('このブラウザではクリップボード自動読み取りが利用できません。入力欄へ直接貼り付けて「取り込む」を押してください。', 'warning');
+    document.getElementById(inputId).focus();
+    return;
+  }
+
+  try {
+    const clipText = await navigator.clipboard.readText();
+    if (!clipText || !clipText.trim()) {
+      showToast('クリップボードが空です。豆瓣などの URL または書誌テキストをコピーしてから押してください。', 'warning');
+      return;
+    }
+    document.getElementById(inputId).value = clipText;
+    await handleExternalImport(mode, clipText);
+  } catch (_) {
+    showToast('クリップボードへのアクセスが拒否されました。入力欄へ手動で貼り付けて「取り込む」を押してください。', 'warning');
+    document.getElementById(inputId).focus();
+  }
+}
+
+async function handleExternalImport(mode, overrideText = null) {
+  const isEdit = mode === 'edit';
+  const inputId = isEdit ? 'externalImportEditInput' : 'externalImportAddInput';
+  const bannerId = isEdit ? 'editSourceBanner' : 'lookupSourceBanner';
+  const inputEl = document.getElementById(inputId);
+  const rawText = (overrideText !== null ? overrideText : inputEl.value).trim();
+
+  if (!rawText) {
+    showToast('豆瓣・CiNii の URL、またはページ上の書誌テキストを貼り付けてください。', 'warning');
+    return;
+  }
+
+  const fillEmptyOnly = isEdit
+    ? Boolean(document.getElementById('externalEditFillEmptyOnly')?.checked)
+    : false;
+
+  let book = null;
+  let sourceLabel = '';
+
+  if (isHttpUrl(rawText)) {
+    setLoading(true, 'URL から書誌情報を取得中...');
+    try {
+      const res = await ApiClient.importFromUrl(rawText);
+      if (res && res.success && res.found && res.book) {
+        book = res.book;
+        sourceLabel = res.source || '外部URL';
+      } else {
+        const msg = (res && res.message) || 'URL からの自動取得に失敗しました。ページ上の書誌テキストをコピーして貼り付けてください。';
+        const banner = document.getElementById(bannerId);
+        if (banner) {
+          banner.textContent = msg;
+          banner.classList.remove('hidden');
+        }
+        showToast(msg, 'warning');
+        return;
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+      return;
+    } finally {
+      setLoading(false);
+    }
+  } else {
+    const parsed = parseExternalBookText(rawText);
+    if (!parsed) {
+      showToast('書誌情報を読み取れませんでした。「タイトル・作者・出版社・出版年・ISBN」を含む部分をコピーして貼り付けてください。', 'warning');
+      return;
+    }
+    book = parsed;
+    sourceLabel = parsed.source || '外部テキスト解析';
+  }
+
+  const prefix = isEdit ? 'edit' : 'add';
+  const fields = [
+    [`${prefix}Isbn`, 'isbn', 'ISBN'],
+    [`${prefix}Title`, 'title', 'タイトル'],
+    [`${prefix}Author`, 'author', '著者'],
+    [`${prefix}Publisher`, 'publisher', '出版社'],
+    [`${prefix}Year`, 'year', '出版年']
+  ];
+
+  const updatedLabels = [];
+  fields.forEach(([elId, key, label]) => {
+    const el = document.getElementById(elId);
+    const val = book[key] || '';
+    if (!el || !val) return;
+    if (fillEmptyOnly && el.value.trim()) return;
+    el.value = val;
+    updatedLabels.push(label);
+  });
+
+  const banner = document.getElementById(bannerId);
+  if (banner) {
+    banner.textContent = updatedLabels.length > 0
+      ? `取り込み成功（${sourceLabel}）: ${updatedLabels.join('・')} を反映しました。内容を確認して保存・登録してください。`
+      : `解析成功（${sourceLabel}）しましたが、空欄の項目がなかったため変更しませんでした。`;
+    banner.classList.remove('hidden');
+  }
+
+  if (updatedLabels.length > 0) {
+    inputEl.value = '';
+    showToast(`${sourceLabel}から ${updatedLabels.join('・')} を取り込みました！`, 'success');
+  } else {
+    showToast('空欄の項目がなかったため変更しませんでした（上書きしたい場合はチェックを外してください）。');
   }
 }
 

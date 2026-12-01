@@ -134,6 +134,10 @@ export const ApiClient = {
     return this.request('searchBooks', { title, author, publisher });
   },
 
+  importFromUrl(url) {
+    return this.request('importFromUrl', { url });
+  },
+
   enrichBooks(limit = 15, startIndex = 0, allowTitleAuthor = false) {
     return this.request('enrichBooks', {
       limit,

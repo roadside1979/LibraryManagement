@@ -1065,3 +1065,43 @@ html, body {
     grid-template-columns: 1.5fr 1fr auto;
   }
 }
+
+/* =========================================
+   External Site (Douban / CiNii) Auto Import
+   ========================================= */
+.external-import-details {
+  margin-top: 4px;
+  border-top: 1px dashed var(--border-strong);
+  padding-top: 8px;
+}
+
+.external-import-details summary {
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--primary);
+  user-select: none;
+}
+
+.external-import-body {
+  margin-top: 8px;
+}
+
+.external-import-hint {
+  margin: 0 0 8px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.external-textarea {
+  resize: vertical;
+  font-family: inherit;
+  font-size: 0.85rem;
+  margin-bottom: 8px;
+}
+
+.external-import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

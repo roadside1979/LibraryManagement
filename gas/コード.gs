@@ -231,6 +231,9 @@ function handleRequest_(e) {
       case 'searchBooks':
         return jsonResponse_(searchBooksByQuery_(params.title, params.author, params.publisher));
 
+      case 'importFromUrl':
+        return jsonResponse_(importBookFromUrl_(params.url));
+
       case 'enrichBooks':
         return jsonResponse_(enrichMissingBooks_(params.limit, params.startIndex, params.allowTitleAuthor === 'true'));
 
@@ -1049,6 +1052,9 @@ function searchBooksByQuery_(rawTitle, rawAuthor, rawPublisher) {
   const titleVariants = buildTextVariants_(title);
   const authorVariants = buildTextVariants_(author);
   const shortTitle = stripSubtitle_(title);
+  const shortTitleVariants = shortTitle && shortTitle !== title ? buildTextVariants_(shortTitle) : [];
+  const compactAuthor = author.replace(/[\s\u3000]+/g, '');
+  const primaryTitle = shortTitle || title;
 
   const runSearchPass = (qTitle, qAuthor, qPublisher, providers) => {
     const label = [qTitle, qAuthor, qPublisher].filter(Boolean).join(' / ');
@@ -1080,43 +1086,54 @@ function searchBooksByQuery_(rawTitle, rawAuthor, rawPublisher) {
     { name: 'GoogleBooks', fn: searchGoogleBooksByQuery_ }
   ];
 
-  // Pass 1: 原文の指定条件で全ソース検索
-  runSearchPass(title, author, publisher, allProviders);
-
-  // Pass 2: 異体字（繁体/旧字体・日本新字体・簡体字）変換バリエーションで検索
-  const altTitleVariants = titleVariants.slice(1, 3);
-  const altAuthor = authorVariants.length > 1 ? authorVariants[1] : author;
-  altTitleVariants.forEach(altTitle => {
-    runSearchPass(altTitle, author, '', primaryProviders);
-  });
-  if (altAuthor && altAuthor !== author && title) {
-    runSearchPass(titleVariants[1] || title, altAuthor, '', primaryProviders);
+  // Pass 1: 括弧・出版年(例: "(1972年)")を除いた中核タイトルで優先検索（ブクログ由来タイトル対策）
+  if (shortTitle && shortTitle !== title && shortTitle.length >= 2) {
+    runSearchPass(shortTitle, compactAuthor || author, '', allProviders);
+    if (author) {
+      // 著者の表記ゆれ（旧字体・スペース・編著等）で弾かれないよう、中核タイトル単独でも必ず検索
+      runSearchPass(shortTitle, '', '', primaryProviders);
+    }
+  } else {
+    runSearchPass(title, compactAuthor || author, publisher, allProviders);
   }
 
-  // Pass 3: 候補が少ない場合、条件を緩和してあいまい検索（著者・出版社を外してタイトルのみ／副題除去）
-  let merged = mergeBookCandidates_(allCandidates, title, author, publisher);
-  if (merged.length < 5 && title) {
+  // Pass 2: 異体字（繁体/旧字体・日本新字体・簡体字）変換バリエーションで検索
+  const altTitles = mergeUniqueLists_(
+    shortTitleVariants.slice(1, 3),
+    titleVariants.slice(1, 3)
+  ).slice(0, 2);
+  const altAuthor = authorVariants.length > 1 ? authorVariants[1] : '';
+
+  altTitles.forEach(altTitle => {
+    runSearchPass(altTitle, '', '', primaryProviders);
+  });
+  if (altAuthor && altAuthor !== author && primaryTitle) {
+    runSearchPass(primaryTitle, altAuthor.replace(/[\s\u3000]+/g, ''), '', primaryProviders);
+  }
+
+  // Pass 3: 著者・出版社条件を外した緩和検索（タイトル一致候補がまだ見つかっていない場合も実行）
+  let merged = mergeBookCandidates_(allCandidates, primaryTitle, author, publisher);
+  const hasStrongTitleHit = merged.some(c => {
+    const nt = normalizeForMatch_(primaryTitle);
+    const ct = normalizeForMatch_(c.title);
+    return nt && ct && (ct === nt || ct.indexOf(nt) !== -1 || nt.indexOf(ct) !== -1);
+  });
+
+  if ((!hasStrongTitleHit || merged.length < 5) && title) {
     if (author || publisher) {
       runSearchPass(title, '', '', primaryProviders);
-      if (altTitleVariants.length > 0) {
-        runSearchPass(altTitleVariants[0], '', '', primaryProviders);
-      }
     }
     if (shortTitle && shortTitle !== title && shortTitle.length >= 2) {
       runSearchPass(shortTitle, '', '', primaryProviders);
-      const shortVariants = buildTextVariants_(shortTitle);
-      if (shortVariants.length > 1) {
-        runSearchPass(shortVariants[1], '', '', primaryProviders);
-      }
     }
-    merged = mergeBookCandidates_(allCandidates, title, author, publisher);
+    merged = mergeBookCandidates_(allCandidates, primaryTitle, author, publisher);
   }
 
-  // Pass 4: それでも3件未満なら CiNii / Google Books で自由語(フリーワード)検索
-  if (merged.length < 3) {
+  // Pass 4: それでも強い一致がない or 3件未満なら CiNii / Google Books で自由語(フリーワード)検索
+  if (!hasStrongTitleHit || merged.length < 3) {
     const freeWordTargets = mergeUniqueLists_(
-      [shortTitle || title],
-      altTitleVariants.slice(0, 1)
+      [primaryTitle],
+      altTitles.slice(0, 1)
     ).filter(Boolean);
     freeWordTargets.forEach(kw => {
       const ciniiFree = searchCiNiiFreeKeyword_(kw);
@@ -1130,7 +1147,7 @@ function searchBooksByQuery_(rawTitle, rawAuthor, rawPublisher) {
         gbFree.forEach(item => allCandidates.push(Object.assign({}, item, { source: 'GoogleBooks' })));
       }
     });
-    merged = mergeBookCandidates_(allCandidates, title, author, publisher);
+    merged = mergeBookCandidates_(allCandidates, primaryTitle, author, publisher);
   }
 
   const finalCandidates = merged.slice(0, 20);
@@ -1141,11 +1158,181 @@ function searchBooksByQuery_(rawTitle, rawAuthor, rawPublisher) {
     found: finalCandidates.length > 0,
     candidates: finalCandidates,
     sources: searchedSources,
-    searchedVariants: titleVariants,
+    searchedVariants: mergeUniqueLists_(shortTitleVariants, titleVariants),
     message: finalCandidates.length > 0
       ? `${finalCandidates.length}件の候補が見つかりました（参照元: ${searchedSources.join(' + ')}）。`
       : '条件に一致する書誌候補が見つかりませんでした。検索語を短くするか、外部サイトで確認してください。'
   };
+}
+
+/**
+ * 外部書籍ページの URL（豆瓣読書 / CiNii Books 等）から書誌情報を直接取得・解析する。
+ * サイト側のアクセス制限(403/418等)でブロックされた場合は理由を返し、テキスト貼り付け解析へ案内する。
+ */
+function importBookFromUrl_(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    return { success: false, code: 'VALIDATION_ERROR', message: '有効な URL（http:// または https://）を入力してください。' };
+  }
+
+  // 1. CiNii Books 書籍ページ (https://ci.nii.ac.jp/ncid/XXXX) -> 公式 JSON から確実に取得
+  const ciniiMatch = /ci\.nii\.ac\.jp\/ncid\/([A-Za-z0-9]+)/i.exec(url);
+  if (ciniiMatch) {
+    const ncid = ciniiMatch[1];
+    try {
+      const jsonUrl = `https://ci.nii.ac.jp/ncid/${encodeURIComponent(ncid)}.json`;
+      const res = UrlFetchApp.fetch(jsonUrl, { muteHttpExceptions: true });
+      if (res.getResponseCode() === 200) {
+        const data = JSON.parse(res.getContentText());
+        const graph = Array.isArray(data['@graph']) ? data['@graph'][0] : data;
+        if (graph) {
+          const titleVal = extractJsonLdText_(graph['dc:title'] || graph.title);
+          const authorVal = extractJsonLdText_(graph['dc:creator']);
+          const pubVal = extractJsonLdText_(graph['dc:publisher']);
+          const dateVal = extractJsonLdText_(graph['dc:date'] || graph['prism:publicationDate']);
+          const isbnVal = extractIsbnFromCiNiiItem_(graph);
+          return {
+            success: true,
+            found: true,
+            source: 'CiNii URL',
+            book: {
+              isbn: isbnVal,
+              title: titleVal,
+              author: cleanAuthorString_(authorVal),
+              publisher: pubVal,
+              year: extractYear_(dateVal)
+            },
+            message: 'CiNii Books の URL から書誌情報を取得しました。'
+          };
+        }
+      }
+    } catch (err) {
+      Logger.log('CiNii URL fetch error: ' + err.message);
+    }
+  }
+
+  // 2. 豆瓣読書 書籍ページ (https://book.douban.com/subject/XXXX/)
+  if (/douban\.com\/subject\/\d+/i.test(url)) {
+    try {
+      const res = UrlFetchApp.fetch(url, {
+        muteHttpExceptions: true,
+        followRedirects: true,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+        }
+      });
+      const code = res.getResponseCode();
+      if (code !== 200) {
+        return {
+          success: false,
+          blocked: true,
+          code: 'REMOTE_BLOCKED',
+          message: `豆瓣サーバーのアクセス制限（HTTP ${code}）により URL からの自動取得ができませんでした。豆瓣ページ上の「タイトル〜ISBN」をコピーして同じ欄に貼り付けると一瞬で自動取り込みできます。`
+        };
+      }
+
+      const html = res.getContentText('UTF-8');
+      const parsed = parseDoubanHtml_(html);
+      if (parsed && (parsed.title || parsed.author || parsed.publisher || parsed.isbn)) {
+        return {
+          success: true,
+          found: true,
+          source: '豆瓣読書 URL',
+          book: parsed,
+          message: '豆瓣読書の URL から書誌情報を取得しました。'
+        };
+      }
+      return {
+        success: false,
+        blocked: true,
+        code: 'PARSE_EMPTY',
+        message: '豆瓣ページから書誌情報を読み取れませんでした（ログイン要求・制限ページの可能性があります）。ページ上の書誌テキストをコピーして同じ欄に貼り付けてください。'
+      };
+    } catch (err) {
+      Logger.log('Douban URL fetch error: ' + err.message);
+      return {
+        success: false,
+        blocked: true,
+        code: 'FETCH_ERROR',
+        message: '豆瓣 URL への接続に失敗しました。ページ上の書誌テキストをコピーして同じ欄に貼り付けてください。'
+      };
+    }
+  }
+
+  return {
+    success: false,
+    code: 'UNSUPPORTED_URL',
+    message: '現在 URL 直接取得に対応しているのは「豆瓣読書 (book.douban.com/subject/...)」と「CiNii Books (ci.nii.ac.jp/ncid/...)」です。他のサイトはページ上の書誌テキストをコピーして貼り付けてください。'
+  };
+}
+
+function extractJsonLdText_(val) {
+  if (!val) return '';
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val)) {
+    return val.map(v => extractJsonLdText_(v)).filter(Boolean).join(', ');
+  }
+  if (typeof val === 'object') {
+    return String(val['@value'] || val.name || '').trim();
+  }
+  return String(val).trim();
+}
+
+function parseDoubanHtml_(html) {
+  const book = { isbn: '', title: '', author: '', publisher: '', year: '' };
+
+  // JSON-LD から優先抽出
+  const ldMatch = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
+  if (ldMatch && ldMatch[1]) {
+    try {
+      const ld = JSON.parse(ldMatch[1].trim());
+      if (ld.name) book.title = String(ld.name).trim();
+      if (ld.isbn) book.isbn = normalizeIsbn_(ld.isbn);
+      if (Array.isArray(ld.author)) {
+        book.author = ld.author.map(a => (a && a.name) ? String(a.name).trim() : '').filter(Boolean).join(', ');
+      } else if (ld.author && ld.author.name) {
+        book.author = String(ld.author.name).trim();
+      }
+    } catch (_) {
+      // ignore JSON-LD parse error
+    }
+  }
+
+  // HTML の v:itemreviewed タイトル
+  if (!book.title) {
+    const titleMatch = /<span[^>]*property=["']v:itemreviewed["'][^>]*>([\s\S]*?)<\/span>/i.exec(html);
+    if (titleMatch) book.title = stripHtmlTags_(titleMatch[1]);
+  }
+
+  // #info ブロックをプレーンテキスト化して各ラベルを抽出
+  const infoMatch = /<div[^>]*id=["']info["'][^>]*>([\s\S]*?)<\/div>/i.exec(html);
+  if (infoMatch) {
+    const plain = infoMatch[1]
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/[ \t]+/g, ' ');
+
+    const getField = (label) => {
+      const re = new RegExp(label + '\\s*[:：]\\s*([^\\n]+)', 'i');
+      const m = re.exec(plain);
+      return m ? m[1].trim() : '';
+    };
+
+    if (!book.author) book.author = getField('作者').replace(/\s*\/\s*/g, ', ').trim();
+    if (!book.publisher) book.publisher = getField('出版社') || getField('出品方');
+    if (!book.year) book.year = extractYear_(getField('出版年'));
+    if (!book.isbn) book.isbn = normalizeIsbn_(getField('ISBN'));
+  }
+
+  return book;
+}
+
+function stripHtmlTags_(str) {
+  return String(str || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
 }
 
 /** CiNii Books 自由語(q)あいまい検索 */
@@ -1298,8 +1485,8 @@ function searchNDLByQuery_(title, author, publisher) {
     };
     let res = UrlFetchApp.fetch(url, options);
     if (res.getResponseCode() === 429) {
-      Utilities.sleep(600);
-      res = UrlFetchApp.fetch(url, options);
+      // OpenSearch が 429 制限時は SRU API へ自動フォールバック
+      return searchNDLViaSru_(title, author, publisher);
     }
     if (res.getResponseCode() !== 200) return [];
 
@@ -1344,6 +1531,73 @@ function searchNDLByQuery_(title, author, publisher) {
     });
   } catch (err) {
     Logger.log('NDL query search error: ' + err.message);
+    return [];
+  }
+}
+
+/** NDL SRU API フォールバック（OpenSearch が 429 制限時にも安定取得） */
+function searchNDLViaSru_(title, author, publisher) {
+  try {
+    const clauses = [];
+    if (title) clauses.push(`title="${String(title).replace(/"/g, '')}"`);
+    if (author) clauses.push(`creator="${String(author).replace(/"/g, '')}"`);
+    if (publisher) clauses.push(`publisher="${String(publisher).replace(/"/g, '')}"`);
+    if (clauses.length === 0) return [];
+
+    const url = 'https://ndlsearch.ndl.go.jp/api/sru?operation=searchRetrieve&version=1.2&maximumRecords=5&recordSchema=dc&recordPacking=xml&query='
+      + encodeURIComponent(clauses.join(' AND '));
+    const res = UrlFetchApp.fetch(url, {
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'LibraryManagementSystem/2.0' }
+    });
+    if (res.getResponseCode() !== 200) return [];
+
+    const doc = XmlService.parse(res.getContentText());
+    const root = doc.getRootElement();
+    const srwNs = root.getNamespace();
+    const recordsEl = root.getChild('records', srwNs);
+    if (!recordsEl) return [];
+
+    const dcNs = XmlService.getNamespace('dc', 'http://purl.org/dc/elements/1.1/');
+    const xsiNs = XmlService.getNamespace('xsi', 'http://www.w3.org/2001/XMLSchema-instance');
+    const results = [];
+
+    recordsEl.getChildren('record', srwNs).forEach(rec => {
+      const dataEl = rec.getChild('recordData', srwNs);
+      if (!dataEl) return;
+      const children = dataEl.getChildren();
+      if (!children || children.length === 0) return;
+      const dcRoot = children[0];
+
+      const t = getXmlText_(dcRoot, 'title', dcNs);
+      if (!t) return;
+      const creators = dcRoot.getChildren('creator', dcNs).map(el => el.getText().trim()).filter(Boolean);
+      const pub = getXmlText_(dcRoot, 'publisher', dcNs);
+      const dateStr = getXmlText_(dcRoot, 'date', dcNs);
+
+      let isbn = '';
+      dcRoot.getChildren('identifier', dcNs).forEach(el => {
+        const typeAttr = el.getAttribute('type', xsiNs);
+        if (typeAttr && /ISBN/i.test(typeAttr.getValue())) {
+          const norm = normalizeIsbn_(el.getText());
+          if (/^(97[89]\d{10}|\d{9}[\dX])$/.test(norm) && (!isbn || norm.length === 13)) {
+            isbn = norm;
+          }
+        }
+      });
+
+      results.push({
+        isbn: isbn,
+        title: t,
+        author: cleanAuthorString_(creators.join(', ')),
+        publisher: pub,
+        year: extractYear_(dateStr)
+      });
+    });
+
+    return results;
+  } catch (err) {
+    Logger.log('NDL SRU fallback error: ' + err.message);
     return [];
   }
 }
@@ -1672,13 +1926,25 @@ function calcBigramSimilarity_(a, b) {
 function isHighConfidenceMatch_(rowTitle, rowAuthor, candidate) {
   if (!candidate || !candidate.title) return false;
   const rTitle = normalizeForMatch_(rowTitle);
+  const rShortTitle = normalizeForMatch_(stripSubtitle_(rowTitle));
   const cTitle = normalizeForMatch_(candidate.title);
+  const cShortTitle = normalizeForMatch_(stripSubtitle_(candidate.title));
   if (!rTitle || !cTitle) return false;
 
-  const titleSim = calcBigramSimilarity_(rTitle, cTitle);
-  const titleMatched = (rTitle === cTitle) ||
-    (rTitle.length >= 4 && (cTitle.indexOf(rTitle) !== -1 || rTitle.indexOf(cTitle) !== -1)) ||
-    titleSim >= 0.72;
+  const titleCandidates = [rTitle, rShortTitle].filter(Boolean);
+  const targetCandidates = [cTitle, cShortTitle].filter(Boolean);
+  let titleMatched = false;
+  for (let i = 0; i < titleCandidates.length; i++) {
+    for (let j = 0; j < targetCandidates.length; j++) {
+      const a = titleCandidates[i];
+      const b = targetCandidates[j];
+      if (a === b || (a.length >= 4 && (b.indexOf(a) !== -1 || a.indexOf(b) !== -1)) || calcBigramSimilarity_(a, b) >= 0.72) {
+        titleMatched = true;
+        break;
+      }
+    }
+    if (titleMatched) break;
+  }
   if (!titleMatched) return false;
 
   const rAuthor = normalizeForMatch_(rowAuthor);
